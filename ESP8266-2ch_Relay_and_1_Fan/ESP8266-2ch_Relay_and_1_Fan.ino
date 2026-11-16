@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <WebSocketsServer.h>
 #include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
@@ -81,8 +82,9 @@ AceButton buttonFanOnOff(FanSwitchPin, HIGH);
 AceButton buttonDimDown(DimmerDownPin, HIGH);
 AceButton buttonDimUp(DimmerUpPin, HIGH);
 
-// --- Web Server & MQTT ---
+// --- Web Server, WebSocket & MQTT ---
 ESP8266WebServer server(80);
+WebSocketsServer webSocket(81);
 WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
 
@@ -90,7 +92,6 @@ PubSubClient mqttClient(espClient);
 String serialBuffer = "";
 unsigned long lastCharTime = 0;
 const unsigned long SERIAL_TIMEOUT = 50;
-String consoleLogBuffer = "";
 
 // --- Wi-Fi Reconnection & AP Fallback State ---
 unsigned long lastWiFiCheckTime = 0;
@@ -105,7 +106,6 @@ void saveConfig(String ssid, String pass, String srv, int prt, String usr, Strin
 void handleCommand(String cmd);
 void reconnectMQTT();
 void callbackMQTT(char* topic, byte* payload, unsigned int length);
-String getStateJson(String logMsg = "");
 void logMessage(String msg);
 void broadcastState();
 void checkWiFiConnection();
@@ -119,6 +119,8 @@ void dimm_Dn();
 void eepromState();
 bool sendPeriodicStatus(void*);
 void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState);
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
+String getStateJson();
 
 // --- Phase Control: Hardware Timer 1 Callback (Fires Triac Pulse) ---
 void IRAM_ATTR onTimer1Fire()
@@ -139,7 +141,7 @@ void IRAM_ATTR handleZeroCross()
   }
 }
 
-// --- Main Dashboard HTML Template ---
+// --- Main Dashboard HTML Template with WebSocket Client ---
 const char MAIN_PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
@@ -163,7 +165,9 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
         .relay-btn.on { background-color: #4CAF50; color: #fff; }
         #console { width: 100%; height: 150px; background-color: #1e1e1e; color: #00ff00; font-family: monospace; font-size: 12px; padding: 10px; box-sizing: border-box; overflow-y: scroll; border-radius: 4px; white-space: pre-wrap; }
         .flex-fill { flex: 1; }
-        #connectionStatus { font-weight: bold; padding: 5px 10px; border-radius: 4px; display: inline-block; background: #e8f5e9; color: #2e7d32; }
+        #connectionStatus { font-weight: bold; padding: 5px 10px; border-radius: 4px; display: inline-block; }
+        .status-disconnected { background: #ffebee; color: #c62828; }
+        .status-connected { background: #e8f5e9; color: #2e7d32; }
     </style>
 </head>
 <body>
@@ -172,7 +176,7 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
     <h2>ESP8266 Home Automation</h2>
     <div class="card">
         <div class="card-title">ESP8266 Status</div>
-        <div id="connectionStatus">Status: Connected</div>
+        <div id="connectionStatus" class="status-disconnected">Status: Connecting...</div>
     </div>
     <div class="card">
         <div class="card-title">Relay Controls</div>
@@ -184,19 +188,19 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
     <div class="card">
         <div class="card-title">Fan Dimmer Control (0-9)</div>
         <div class="row">
-            <button onclick="sendAction('DIMMER 0')">MIN (0)</button>
-            <button onclick="sendAction('DIMM_DN')">Step -</button>
+            <button onclick="sendCommand('DIMMER 0')">MIN (0)</button>
+            <button onclick="sendCommand('DIMM_DN')">Step -</button>
             <input type="range" id="dimmerSlider" class="flex-fill" min="0" max="9" value="0" onchange="onSliderChange(this.value)">
-            <button onclick="sendAction('DIMM_UP')">Step +</button>
-            <button onclick="sendAction('DIMMER 9')">MAX (9)</button>
+            <button onclick="sendCommand('DIMM_UP')">Step +</button>
+            <button onclick="sendCommand('DIMMER 9')">MAX (9)</button>
         </div>
     </div>
     <div class="card">
         <div class="card-title">Global Commands & Status</div>
         <div class="row">
-            <button class="flex-fill" onclick="sendAction('ALL_ON')">ALL ON</button>
-            <button class="flex-fill" onclick="sendAction('ALL_OFF')">ALL OFF</button>
-            <button class="flex-fill" onclick="sendAction('STATUS')">Get Status</button>
+            <button class="flex-fill" onclick="sendCommand('ALL_ON')">ALL ON</button>
+            <button class="flex-fill" onclick="sendCommand('ALL_OFF')">ALL OFF</button>
+            <button class="flex-fill" onclick="sendCommand('STATUS')">Get Status</button>
         </div>
     </div>
     <div class="card">
@@ -205,37 +209,94 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
     </div>
 </div>
 <script>
+    let ws;
     let relayStates = [false, false];
-    function toggleRelay(relayNum) { sendAction(`POWER${relayNum} ${relayStates[relayNum - 1] ? 'OFF' : 'ON'}`); }
-    function onSliderChange(val) { sendAction(`DIMMER ${val}`); }
-    function sendAction(cmd) {
-        fetch('/cmd?action=' + encodeURIComponent(cmd)).then(res => res.json()).then(data => updateUIState(data)).catch(err => {});
-    }
-    function pollState() {
-        fetch('/status-json').then(res => res.json()).then(data => updateUIState(data)).catch(err => {});
-    }
-    function updateUIState(data) {
-        if (data.relays) {
-            data.relays.forEach((state, i) => {
-                relayStates[i] = state;
-                const btn = document.getElementById(`relay-${i + 1}`);
-                if (state) {
-                    btn.innerText = `Relay ${i + 1}\nON`;
-                    btn.classList.add('on');
+    let reconnectAttempts = 0;
+
+    function initWebSocket() {
+        ws = new WebSocket('ws://' + window.location.hostname + ':81/');
+        
+        ws.onopen = function(event) {
+            reconnectAttempts = 0;
+            updateConnectionBanner(true);
+            appendConsole("Connected to ESP8266 WebSocket server.");
+            sendCommand('STATUS');
+        };
+        
+        ws.onclose = function(event) {
+            updateConnectionBanner(false);
+            let timeout = Math.min(1000 * Math.pow(1.5, reconnectAttempts), 10000);
+            appendConsole(`Disconnected. Reconnecting in ${Math.round(timeout/1000)}s...`);
+            setTimeout(initWebSocket, timeout);
+            reconnectAttempts++;
+        };
+        
+        ws.onmessage = function(event) {
+            try {
+                const data = JSON.parse(event.data);
+                if (data.type === 'console_log') {
+                    appendConsole(data.message);
                 } else {
-                    btn.innerText = `Relay ${i + 1}\nOFF`;
-                    btn.classList.remove('on');
+                    if (data.POWER1 !== undefined) updateRelayUI(1, data.POWER1 === 'ON');
+                    if (data.POWER2 !== undefined) updateRelayUI(2, data.POWER2 === 'ON');
+                    if (data.Dimmer !== undefined) {
+                        document.getElementById('dimmerSlider').value = data.Dimmer;
+                    }
                 }
-            });
+            } catch (e) {
+                appendConsole(event.data);
+            }
+        };
+    }
+
+    function updateConnectionBanner(connected) {
+        const banner = document.getElementById('connectionStatus');
+        if (connected) {
+            banner.innerText = "Status: Connected";
+            banner.className = "status-connected";
+        } else {
+            banner.innerText = "Status: Disconnected";
+            banner.className = "status-disconnected";
         }
-        if (data.dimmer !== undefined) document.getElementById('dimmerSlider').value = data.dimmer;
-        if (data.log) {
-            const consoleEl = document.getElementById('console');
-            consoleEl.innerHTML += data.log + '\n';
+    }
+
+    function toggleRelay(relayNum) { 
+        sendCommand(`POWER${relayNum} ${relayStates[relayNum - 1] ? 'OFF' : 'ON'}`); 
+    }
+
+    function onSliderChange(val) { 
+        sendCommand(`DIMMER ${val}`); 
+    }
+
+    function sendCommand(cmd) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({command: cmd}));
+        }
+    }
+
+    function updateRelayUI(relayNum, isOn) {
+        relayStates[relayNum - 1] = isOn;
+        const btn = document.getElementById(`relay-${relayNum}`);
+        if (btn) {
+            if (isOn) {
+                btn.innerText = `Relay ${relayNum}\nON`;
+                btn.classList.add('on');
+            } else {
+                btn.innerText = `Relay ${relayNum}\nOFF`;
+                btn.classList.remove('on');
+            }
+        }
+    }
+
+    function appendConsole(msg) {
+        const consoleEl = document.getElementById('console');
+        if (consoleEl) {
+            consoleEl.innerHTML += msg + '\n';
             consoleEl.scrollTop = consoleEl.scrollHeight;
         }
     }
-    window.onload = function() { pollState(); setInterval(pollState, 3000); };
+
+    window.onload = initWebSocket;
 </script>
 </body>
 </html>
@@ -345,11 +406,15 @@ void saveConfig(String ssid, String pass, String srv, int prt, String usr, Strin
 
 void logMessage(String msg) {
     Serial.println(msg);
-    if (consoleLogBuffer.length() > 2000) consoleLogBuffer = consoleLogBuffer.substring(consoleLogBuffer.length() - 1500);
-    consoleLogBuffer += msg + "\n";
+    JsonDocument doc;
+    doc["type"] = "console_log";
+    doc["message"] = msg;
+    String output;
+    serializeJson(doc, output);
+    webSocket.broadcastTXT(output);
 }
 
-// --- Instant State Broadcast (Serial & MQTT Echo) ---
+// --- Instant State Broadcast (Serial, MQTT & WebSocket Echo) ---
 void broadcastState() {
     JsonDocument doc;
     doc["POWER1"] = relayStates[0] ? "ON" : "OFF";
@@ -358,7 +423,7 @@ void broadcastState() {
     String out;
     serializeJson(doc, out);
 
-    // Echo to Serial Terminal Log
+    // Echo to Serial Terminal Log & WebSockets
     logMessage(">> STATE BROADCAST: " + out);
 
     // Echo to MQTT Broker
@@ -376,7 +441,7 @@ void setDimmerLevel(uint8_t val) {
     EEPROM.write(EEPROM_TRIAC_STATE, triacState ? 1 : 0);
     EEPROM.commit();
     logMessage(">> Dimmer set to: " + String(dimm_value));
-    broadcastState(); // Instant echo across serial & MQTT
+    broadcastState(); 
 }
 
 void triacOn() {
@@ -411,7 +476,7 @@ void setRelayState(int relay, bool turnOn) {
     EEPROM.commit();
     relayStates[relay - 1] = turnOn;
     logMessage(">> Relay " + String(relay) + " -> " + (turnOn ? "ON" : "OFF"));
-    broadcastState(); // Instant echo across serial & MQTT
+    broadcastState(); 
 }
 
 void relayToggle(int relay) {
@@ -483,6 +548,7 @@ void enterAPMode() {
     logMessage(">> AP Password: " + String(apPass));
     logMessage(">> AP IP Addr:  " + WiFi.softAPIP().toString());
 
+    webSocket.close();
     server.stop();
 
     server.on("/", [](){ server.send_P(200, "text/html", CONFIG_PAGE); });
@@ -550,7 +616,7 @@ void reconnectMQTT() {
             if (mqttClient.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {
                 mqttClient.subscribe(mqtt_topic_cmd.c_str());
                 logMessage(">> MQTT Connected & Subscribed!");
-                broadcastState(); // Broadcast state on fresh connection
+                broadcastState(); 
             } else {
                 logMessage(">> MQTT Connection failed, will retry...");
             }
@@ -568,6 +634,28 @@ void callbackMQTT(char* topic, byte* payload, unsigned int length) {
 bool sendPeriodicStatus(void*) {
     broadcastState();
     return true;
+}
+
+// --- WebSocket Event Callback ---
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+    switch (type) {
+        case WStype_DISCONNECTED:
+            break;
+        case WStype_CONNECTED:
+            Serial.println("STATUS");
+            break;
+        case WStype_TEXT: {
+            JsonDocument doc;
+            DeserializationError error = deserializeJson(doc, payload, length);
+            if (!error && doc.containsKey("command")) {
+                String cmd = doc["command"].as<String>();
+                handleCommand(cmd);
+            }
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 void handleCommand(String cmd) {
@@ -594,15 +682,11 @@ void handleCommand(String cmd) {
     }
 }
 
-String getStateJson(String logMsg) {
-    if (logMsg.length() > 0) logMessage(logMsg);
+String getStateJson() {
     JsonDocument doc;
-    JsonArray relays = doc["relays"].to<JsonArray>();
-    relays.add(relayStates[0]);
-    relays.add(relayStates[1]);
-    doc["dimmer"] = dimm_value;
-    doc["log"] = consoleLogBuffer;
-    consoleLogBuffer = "";
+    doc["POWER1"] = relayStates[0] ? "ON" : "OFF";
+    doc["POWER2"] = relayStates[1] ? "ON" : "OFF";
+    doc["Dimmer"] = dimm_value;
     String output;
     serializeJson(doc, output);
     return output;
@@ -693,15 +777,6 @@ void setup() {
         String resp; serializeJson(doc, resp);
         server.send(200, "application/json", resp);
     });
-    server.on("/cmd", [](){
-        if (server.hasArg("action")) {
-            handleCommand(server.arg("action"));
-            server.send(200, "application/json", getStateJson());
-        } else {
-            server.send(400, "application/json", "{\"error\":\"Missing action\"}");
-        }
-    });
-    server.on("/status-json", [](){ server.send(200, "application/json", getStateJson()); });
     server.on("/save-settings", HTTP_POST, [](){
         saveConfig(
             server.hasArg("wifi_ssid") ? server.arg("wifi_ssid") : DEFAULT_SSID,
@@ -728,6 +803,9 @@ void setup() {
     });
     server.begin();
 
+    webSocket.begin();
+    webSocket.onEvent(webSocketEvent);
+
     timer.every(10000, sendPeriodicStatus);
 }
 
@@ -750,6 +828,7 @@ void loop() {
         mqttClient.loop();
     }
     
+    webSocket.loop();
     server.handleClient();
 
     buttonRelay1.check();
