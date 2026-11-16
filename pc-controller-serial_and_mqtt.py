@@ -6,17 +6,19 @@ from tkinter import messagebox, scrolledtext, ttk
 import serial
 import serial.tools.list_ports
 import paho.mqtt.client as mqtt
+import asyncio
+import websockets
 
 CONFIG_FILE = "esp8266_config.json"
 
 
 class ConfigWindow(tk.Toplevel):
-    """Dedicated Configuration Window for Serial & MQTT Settings"""
+    """Dedicated Configuration Window for Serial, WebSocket & MQTT Settings"""
 
     def __init__(self, parent, current_config, on_save_callback):
         super().__init__(parent)
-        self.title("Connection & MQTT Configuration")
-        self.geometry("460x520")
+        self.title("Connection & Protocol Configuration")
+        self.geometry("460x580")
         self.resizable(False, False)
         self.config_data = current_config
         self.on_save_callback = on_save_callback
@@ -33,7 +35,7 @@ class ConfigWindow(tk.Toplevel):
 
         ttk.Label(
             main_frame,
-            text="Serial & Broker Configuration",
+            text="Advanced Configuration",
             font=("Arial", 12, "bold"),
         ).pack(anchor="w", pady=(0, 10))
 
@@ -45,6 +47,8 @@ class ConfigWindow(tk.Toplevel):
         self.entries = {}
         fields = [
             ("baud", "Default Baudrate:"),
+            ("esp_ip", "ESP8266 Local IP:"),
+            ("ws_port", "WebSocket Port:"),
             ("mqtt_server", "MQTT Server:"),
             ("mqtt_port", "MQTT Port:"),
             ("mqtt_user", "MQTT Username:"),
@@ -90,11 +94,15 @@ class ConfigWindow(tk.Toplevel):
         new_config = {}
         for key, entry in self.entries.items():
             val = entry.get()
-            if key in ["baud", "mqtt_port"]:
+            if key in ["baud", "mqtt_port", "ws_port"]:
                 try:
                     val = int(val)
                 except ValueError:
-                    val = 115200 if key == "baud" else 8883
+                    val = (
+                        115200
+                        if key == "baud"
+                        else (81 if key == "ws_port" else 8883)
+                    )
             new_config[key] = val
 
         self.on_save_callback(new_config)
@@ -108,13 +116,19 @@ class ESP8266ControllerApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("ESP8266 Home Automation Controller")
-        self.root.geometry("620x580")
+        self.root.title("ESP8266 Multi-Protocol Controller")
+        self.root.geometry("620x680")
         self.root.resizable(False, False)
 
+        # Connection states
         self.ser = None
         self.is_connected = False
         self.read_thread = None
+
+        self.is_ip_connected = False
+        self.ws_connection = None
+        self.ws_loop = None
+        self.ws_thread = None
 
         # 2 Relays mapped to your firmware design
         self.relay_states = [False, False]
@@ -136,6 +150,8 @@ class ESP8266ControllerApp:
         default_config = {
             "port": "",
             "baud": 115200,
+            "esp_ip": "192.168.29.100",
+            "ws_port": 81,
             "mqtt_server": "i11b0026.ala.eu-central-1.emqxsl.com",
             "mqtt_port": 8883,
             "mqtt_user": "admin",
@@ -167,6 +183,7 @@ class ESP8266ControllerApp:
                 self.config["baud"] = int(self.baud_entry.get())
             except ValueError:
                 pass
+            self.config["esp_ip"] = self.ip_entry.get()
             self.save_config_to_disk()
 
             if hasattr(self, "mqtt_client"):
@@ -212,7 +229,7 @@ class ESP8266ControllerApp:
         top_bar.pack(fill="x", padx=10, pady=(10, 0))
 
         title_lbl = ttk.Label(
-            top_bar, text="ESP8266 Companion Controller", font=("Arial", 12, "bold")
+            top_bar, text="ESP8266 Multi-Protocol Controller", font=("Arial", 12, "bold")
         )
         title_lbl.pack(side="left", padx=5)
 
@@ -227,11 +244,11 @@ class ESP8266ControllerApp:
         )
         config_btn.pack(side="right", padx=5)
 
-        # --- CONNECTION FRAME ---
+        # --- SERIAL CONNECTION FRAME ---
         conn_frame = ttk.LabelFrame(
-            self.root, text="Serial Connection", padding=10
+            self.root, text="Serial Connection (USB / COM)", padding=10
         )
-        conn_frame.pack(fill="x", padx=10, pady=10)
+        conn_frame.pack(fill="x", padx=10, pady=5)
 
         ttk.Label(conn_frame, text="Port:").grid(
             row=0, column=0, sticky="w", padx=5
@@ -244,17 +261,34 @@ class ESP8266ControllerApp:
         )
         refresh_btn.grid(row=0, column=2, padx=5)
 
-        ttk.Label(conn_frame, text="Baudrate:").grid(
+        ttk.Label(conn_frame, text="Baud:").grid(
             row=0, column=3, sticky="w", padx=5
         )
-        self.baud_entry = ttk.Entry(conn_frame, width=10)
+        self.baud_entry = ttk.Entry(conn_frame, width=8)
         self.baud_entry.insert(0, "115200")
         self.baud_entry.grid(row=0, column=4, padx=5)
 
         self.connect_btn = ttk.Button(
             conn_frame, text="Connect", command=self.toggle_connection
         )
-        self.connect_btn.grid(row=0, column=5, padx=10)
+        self.connect_btn.grid(row=0, column=5, padx=5)
+
+        # --- IP / WEBSOCKET CONNECTION FRAME (Browser UI WS) ---
+        ip_frame = ttk.LabelFrame(
+            self.root, text="Browser UI / WebSocket Connection (Wi-Fi)", padding=10
+        )
+        ip_frame.pack(fill="x", padx=10, pady=5)
+
+        ttk.Label(ip_frame, text="ESP8266 IP:").grid(
+            row=0, column=0, sticky="w", padx=5
+        )
+        self.ip_entry = ttk.Entry(ip_frame, width=20)
+        self.ip_entry.grid(row=0, column=1, padx=5)
+
+        self.ip_connect_btn = ttk.Button(
+            ip_frame, text="Connect IP", command=self.toggle_ip_connection
+        )
+        self.ip_connect_btn.grid(row=0, column=2, padx=10)
 
         # --- RELAYS FRAME (2 Relays) ---
         relay_frame = ttk.LabelFrame(self.root, text="Relay Controls", padding=10)
@@ -325,7 +359,7 @@ class ESP8266ControllerApp:
 
         # --- LOG / CONSOLE OUTPUT ---
         log_frame = ttk.LabelFrame(
-            self.root, text="Serial Console / Feedback", padding=10
+            self.root, text="Console / Feedback Log", padding=10
         )
         log_frame.pack(fill="both", expand=True, padx=10, pady=5)
 
@@ -366,6 +400,7 @@ class ESP8266ControllerApp:
     def load_saved_settings(self):
         saved_port = self.config.get("port")
         saved_baud = self.config.get("baud")
+        saved_ip = self.config.get("esp_ip")
         available_ports = list(self.port_combo["values"])
 
         if saved_baud:
@@ -375,8 +410,16 @@ class ESP8266ControllerApp:
         if saved_port and saved_port in available_ports:
             self.port_combo.set(saved_port)
 
+        if saved_ip:
+            self.ip_entry.delete(0, tk.END)
+            self.ip_entry.insert(0, str(saved_ip))
+
     def toggle_connection(self):
         if not self.is_connected:
+            if self.is_ip_connected:
+                messagebox.showwarning("Warning", "Disconnect IP WebSocket first.")
+                return
+
             selected_port = self.port_combo.get()
             baudrate_str = self.baud_entry.get()
 
@@ -404,7 +447,7 @@ class ESP8266ControllerApp:
                 self.read_thread.start()
 
                 self.log_message(
-                    f"Connected to {selected_port} at {baudrate} baud.\n"
+                    f"Connected to Serial {selected_port} at {baudrate} baud.\n"
                 )
                 self.send_command("STATUS")
             except Exception as e:
@@ -420,14 +463,83 @@ class ESP8266ControllerApp:
                 self.ser.cancel_read()
                 self.ser.cancel_write()
                 self.ser.close()
-        except Exception as e:
-            print(e)
+        except Exception:
+            pass
 
         try:
             self.connect_btn.config(text="Connect")
             self.port_combo.config(state="readonly")
             self.baud_entry.config(state="normal")
-            self.log_message("Disconnected.\n")
+            self.log_message("Serial Disconnected.\n")
+        except Exception:
+            pass
+
+    # --- WebSocket / IP Connection Logic ---
+    def toggle_ip_connection(self):
+        if not self.is_ip_connected:
+            if self.is_connected:
+                messagebox.showwarning("Warning", "Disconnect Serial first.")
+                return
+
+            ip_address = self.ip_entry.get().strip()
+            if not ip_address:
+                messagebox.showerror("Error", "Please enter a valid ESP8266 IP address.")
+                return
+
+            self.config["esp_ip"] = ip_address
+            self.save_config_to_disk()
+
+            # Start WebSocket connection thread
+            self.ws_thread = threading.Thread(
+                target=self.start_ws_client_thread, args=(ip_address,), daemon=True
+            )
+            self.ws_thread.start()
+        else:
+            self.disconnect_ip()
+
+    def start_ws_client_thread(self, ip):
+        self.ws_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.ws_loop)
+        try:
+            self.ws_loop.run_until_complete(self.ws_client_handler(ip))
+        except Exception as e:
+            self.safe_log(f">> WebSocket Loop Error: {e}\n")
+
+    async def ws_client_handler(self, ip):
+        ws_port = self.config.get("ws_port", 81)
+        uri = f"ws://{ip}:{ws_port}/"
+        self.safe_log(f">> Connecting to WebSocket {uri}...\n")
+        try:
+            async with websockets.connect(uri) as websocket:
+                self.ws_connection = websocket
+                self.is_ip_connected = True
+                self.root.after(0, lambda: self.ip_connect_btn.config(text="Disconnect IP"))
+                self.root.after(0, lambda: self.ip_entry.config(state="disabled"))
+                self.safe_log(f">> Connected to ESP8266 WebSocket at {ip}!\n")
+                
+                # Request initial status
+                await websocket.send(json.dumps({"command": "STATUS"}))
+
+                async for message in websocket:
+                    self.safe_log(f"<< {message}\n")
+                    self.parse_esp_feedback(message)
+        except Exception as e:
+            self.safe_log(f">> WebSocket Connection Failed: {e}\n")
+        finally:
+            self.is_ip_connected = False
+            self.ws_connection = None
+            self.root.after(0, lambda: self.ip_connect_btn.config(text="Connect IP"))
+            self.root.after(0, lambda: self.ip_entry.config(state="normal"))
+            self.safe_log(">> IP WebSocket Disconnected.\n")
+
+    def disconnect_ip(self):
+        if self.ws_connection and self.ws_loop:
+            asyncio.run_coroutine_threadsafe(self.ws_connection.close(), self.ws_loop)
+        self.is_ip_connected = False
+        try:
+            self.ip_connect_btn.config(text="Connect IP")
+            self.ip_entry.config(state="normal")
+            self.log_message("WebSocket Disconnected.\n")
         except Exception:
             pass
 
@@ -439,6 +551,7 @@ class ESP8266ControllerApp:
         self.send_command(cmd)
 
     def send_command(self, cmd):
+        # Priority 1: Serial
         if self.is_connected and self.ser and self.ser.is_open:
             try:
                 full_cmd = (cmd + "\n").encode("utf-8")
@@ -447,15 +560,24 @@ class ESP8266ControllerApp:
             except Exception as e:
                 self.log_message(f">> Serial Write Error: {e}\n")
                 self.disconnect_serial()
+        
+        # Priority 2: IP / WebSocket (Browser UI WebSocket)
+        elif self.is_ip_connected and self.ws_connection and self.ws_loop:
+            try:
+                payload = json.dumps({"command": cmd})
+                asyncio.run_coroutine_threadsafe(self.ws_connection.send(payload), self.ws_loop)
+                self.log_message(f">> {cmd} (WebSocket IP)\n")
+            except Exception as e:
+                self.log_message(f">> WebSocket Send Error: {e}\n")
+        
+        # Priority 3: Fallback MQTT Broadcast
         else:
             try:
-                t_cmd = self.config.get(
-                    "mqtt_topic_cmd", "home/esp8266/command"
-                )
+                t_cmd = self.config.get("mqtt_topic_cmd", "home/esp8266/command")
                 self.mqtt_client.publish(t_cmd, cmd)
-                self.log_message(f">> {cmd} (MQTT Publish)\n")
+                self.log_message(f">> {cmd} (MQTT Broadcast)\n")
             except Exception as e:
-                self.log_message(f">> {cmd} (Failed - No Connection)\n")
+                self.log_message(f">> {cmd} (Failed - No Active Link)\n")
 
     def on_slider_release(self, event):
         val_int = int(round(self.dimmer_slider.get()))
@@ -481,7 +603,22 @@ class ESP8266ControllerApp:
         try:
             data = json.loads(line)
             
-            # Check for POWER1/POWER2 keys (e.g. {"POWER1":"ON","POWER2":"OFF","Dimmer":5})
+            # Check for state_update wrappers
+            if "type" in data and data["type"] == "state_update":
+                if "relays" in data:
+                    for i, state in enumerate(data["relays"]):
+                        if i < 2:
+                            self.relay_states[i] = state
+                            self.root.after(
+                                0, lambda idx=i, val=state: self.update_ui_relay(idx, val)
+                            )
+                if "dimmer" in data:
+                    dim_val = int(data["dimmer"])
+                    self.last_sent_dimmer = dim_val
+                    self.root.after(0, lambda v=dim_val: self.dimmer_slider.set(v))
+                return
+
+            # Check for POWER1/POWER2 keys
             for i in range(1, 3):
                 key = f"POWER{i}"
                 if key in data:
@@ -489,9 +626,7 @@ class ESP8266ControllerApp:
                     self.relay_states[i - 1] = is_on
                     self.root.after(
                         0,
-                        lambda idx=i - 1, val=is_on: self.update_ui_relay(
-                            idx, val
-                        ),
+                        lambda idx=i - 1, val=is_on: self.update_ui_relay(idx, val),
                     )
 
             if "Dimmer" in data:
@@ -499,16 +634,12 @@ class ESP8266ControllerApp:
                 self.last_sent_dimmer = dim_val
                 self.root.after(0, lambda v=dim_val: self.dimmer_slider.set(v))
 
-            # Backward compatibility for array-based JSON formats if used
             if "relays" in data:
                 for i, state in enumerate(data["relays"]):
                     if i < 2:
                         self.relay_states[i] = state
                         self.root.after(
-                            0,
-                            lambda idx=i, val=state: self.update_ui_relay(
-                                idx, val
-                            ),
+                            0, lambda idx=i, val=state: self.update_ui_relay(idx, val)
                         )
             if "dimmer" in data:
                 dim_val = int(data["dimmer"])
@@ -543,6 +674,7 @@ class ESP8266ControllerApp:
 
     def on_closing(self):
         self.is_connected = False
+        self.disconnect_ip()
         try:
             if self.ser and self.ser.is_open:
                 self.ser.cancel_read()
