@@ -34,7 +34,8 @@ String mqtt_topic_state;
 
 // --- Controller State ---
 bool relayStates[2] = {false, false};
-uint8_t dimm_value = 0; // 0 to 9
+uint8_t dimm_value = 0;      // 0 to 9
+uint8_t lastActiveSpeed = 9; // Remembered non-zero speed (1 to 9)
 volatile bool triacState = false;
 
 // 10 stages (0 to 9) mapped to microsecond delays from Zero Cross
@@ -61,16 +62,19 @@ auto timer = timer_create_default();
 #define DimmerDownPin  D4  // GPIO 2
 #define SwitchPin1     D5  // GPIO 14 - Wall Switch for Relay 1
 #define SwitchPin2     D6  // GPIO 12 - Wall Switch for Relay 2
-#define FanSwitchPin   D7  // GPIO 13 - Fan On/Off Switch
+#define BuzzerPin      D7  // GPIO 13 - Piezo Buzzer Output (replaces FanSwitchPin)
 #define TriacPin       D8  // GPIO 15 - Triac Gate Output
 
+#define BUZZER_FREQ    2400
+
 // --- EEPROM Configuration Storage Layout (512 bytes) ---
-#define EEPROM_RELAY1      0
-#define EEPROM_RELAY2      1
-#define EEPROM_DIMMER      7
-#define EEPROM_TRIAC_STATE 8
-#define EEPROM_FIRST_BOOT  10 // 1 byte flag (0xFF = unconfigured first boot, 0x5A = configured)
-#define EEPROM_CFG_START   16 
+#define EEPROM_RELAY1            0
+#define EEPROM_RELAY2            1
+#define EEPROM_DIMMER            7
+#define EEPROM_TRIAC_STATE       8
+#define EEPROM_LAST_ACTIVE_DIMM  9  // Remembered non-zero speed (1..9)
+#define EEPROM_FIRST_BOOT        10 // 1 byte flag (0xFF = unconfigured first boot, 0x5A = configured)
+#define EEPROM_CFG_START         16
 
 #define DIMMER_MIN 0
 #define DIMMER_MAX 9
@@ -78,7 +82,6 @@ auto timer = timer_create_default();
 // --- AceButton Instances ---
 AceButton buttonRelay1(SwitchPin1, HIGH);
 AceButton buttonRelay2(SwitchPin2, HIGH);
-AceButton buttonFanOnOff(FanSwitchPin, HIGH);
 AceButton buttonDimDown(DimmerDownPin, HIGH);
 AceButton buttonDimUp(DimmerUpPin, HIGH);
 
@@ -95,8 +98,8 @@ const unsigned long SERIAL_TIMEOUT = 50;
 
 // --- Wi-Fi Reconnection & AP Fallback State ---
 unsigned long lastWiFiCheckTime = 0;
-const unsigned long WIFI_RETRY_INTERVAL = 10000; 
-unsigned long wifiDisconnectedStartTime = 0;        
+const unsigned long WIFI_RETRY_INTERVAL = 10000;
+unsigned long wifiDisconnectedStartTime = 0;
 const unsigned long WIFI_AP_FALLBACK_TIMEOUT = 600000; // 10 minutes
 bool apModeActive = false;
 
@@ -113,20 +116,37 @@ void enterAPMode();
 void setRelayState(int relay, bool turnOn);
 void relayToggle(int relay);
 void setDimmerLevel(uint8_t val);
-void triacOnOff();
+void triacOn();
+void triacOff();
 void dimm_Up();
 void dimm_Dn();
+void handleDimUpLongPress();
+void handleDimDownLongPress();
+void beepBuzzer(uint16_t freq, unsigned long durationMs);
+bool stopBuzzerTask(void*);
 void eepromState();
 bool sendPeriodicStatus(void*);
 void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState);
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
 String getStateJson();
 
+// --- Non-Blocking Buzzer Feedback ---
+bool stopBuzzerTask(void*) {
+    noTone(BuzzerPin);
+    digitalWrite(BuzzerPin, LOW);
+    return false;
+}
+
+void beepBuzzer(uint16_t freq, unsigned long durationMs) {
+    tone(BuzzerPin, freq);
+    timer.in(durationMs, stopBuzzerTask);
+}
+
 // --- Phase Control: Hardware Timer 1 Callback (Fires Triac Pulse) ---
 void IRAM_ATTR onTimer1Fire()
 {
     digitalWrite(TriacPin, HIGH);
-    os_delay_us(30); 
+    os_delay_us(30);
     digitalWrite(TriacPin, LOW);
     timer1_disable();
 }
@@ -437,34 +457,91 @@ void setDimmerLevel(uint8_t val) {
     if (val > DIMMER_MAX) val = DIMMER_MAX;
     dimm_value = val;
     triacState = (dimm_value > 0);
+
+    if (dimm_value > DIMMER_MIN) {
+        lastActiveSpeed = dimm_value;
+        EEPROM.write(EEPROM_LAST_ACTIVE_DIMM, lastActiveSpeed);
+    }
+
     EEPROM.write(EEPROM_DIMMER, dimm_value);
     EEPROM.write(EEPROM_TRIAC_STATE, triacState ? 1 : 0);
     EEPROM.commit();
-    logMessage(">> Dimmer set to: " + String(dimm_value));
-    broadcastState(); 
+    logMessage(">> Dimmer set to: " + String(dimm_value) + " (Last active: " + String(lastActiveSpeed) + ")");
+    broadcastState();
 }
 
 void triacOn() {
-    uint8_t saved = EEPROM.read(EEPROM_DIMMER);
-    setDimmerLevel((saved > 0 && saved <= DIMMER_MAX) ? saved : DIMMER_MAX);
+    uint8_t target = (lastActiveSpeed > DIMMER_MIN && lastActiveSpeed <= DIMMER_MAX)
+                     ? lastActiveSpeed
+                     : DIMMER_MAX;
+    setDimmerLevel(target);
 }
 
 void triacOff() {
     setDimmerLevel(DIMMER_MIN);
 }
 
-void triacOnOff() {
-    if (triacState) triacOff(); else triacOn();
-}
-
 void dimm_Up() {
-    if (!triacState) { setDimmerLevel(1); return; }
-    if (dimm_value < DIMMER_MAX) setDimmerLevel(dimm_value + 1);
+    if (!triacState) {
+        uint8_t startLevel = (lastActiveSpeed > DIMMER_MIN && lastActiveSpeed <= DIMMER_MAX)
+                             ? lastActiveSpeed
+                             : 1;
+        setDimmerLevel(startLevel);
+        beepBuzzer(BUZZER_FREQ, 45);
+        return;
+    }
+    if (dimm_value < DIMMER_MAX) {
+        setDimmerLevel(dimm_value + 1);
+        beepBuzzer(BUZZER_FREQ, 35);
+    }
 }
 
 void dimm_Dn() {
     if (!triacState) return;
-    if (dimm_value > DIMMER_MIN) setDimmerLevel(dimm_value - 1);
+    if (dimm_value > DIMMER_MIN) {
+        setDimmerLevel(dimm_value - 1);
+        beepBuzzer(BUZZER_FREQ - 300, 35);
+    }
+}
+
+// Long press on UP:
+// - If OFF: turn ON to remembered lastActiveSpeed
+// - If ON and < MAX: jump straight to MAX (9)
+// - If ON and already MAX (9): turn OFF (0)
+void handleDimUpLongPress() {
+    if (!triacState) {
+        logMessage(">> Long Press UP (OFF -> ON): Restoring speed " + String(lastActiveSpeed));
+        triacOn();
+        beepBuzzer(BUZZER_FREQ + 400, 90);
+    } else if (dimm_value < DIMMER_MAX) {
+        logMessage(">> Long Press UP (ON -> MAX 9)");
+        setDimmerLevel(DIMMER_MAX);
+        beepBuzzer(BUZZER_FREQ + 600, 120);
+    } else {
+        logMessage(">> Long Press UP (MAX 9 -> OFF)");
+        triacOff();
+        beepBuzzer(BUZZER_FREQ - 500, 120);
+    }
+}
+
+// Long press on DOWN:
+// - If OFF: turn ON to remembered lastActiveSpeed
+// - If ON and > 1: jump straight to speed 1
+// - If ON and <= 1: turn OFF (0)
+void handleDimDownLongPress() {
+    if (!triacState) {
+        logMessage(">> Long Press DOWN (OFF -> ON): Restoring speed " + String(lastActiveSpeed));
+        triacOn();
+        beepBuzzer(BUZZER_FREQ + 400, 90);
+    } else if (dimm_value > 1) {
+        logMessage(">> Long Press DOWN (ON -> MIN ACTIVE 1)");
+        setDimmerLevel(1);
+        beepBuzzer(BUZZER_FREQ - 200, 90);
+    } else {
+        logMessage(">> Long Press DOWN -> OFF");
+        triacOff();
+        beepBuzzer(BUZZER_FREQ - 500, 120);
+    }
 }
 
 // --- Relay Control ---
@@ -476,7 +553,8 @@ void setRelayState(int relay, bool turnOn) {
     EEPROM.commit();
     relayStates[relay - 1] = turnOn;
     logMessage(">> Relay " + String(relay) + " -> " + (turnOn ? "ON" : "OFF"));
-    broadcastState(); 
+    beepBuzzer(turnOn ? BUZZER_FREQ + 200 : BUZZER_FREQ - 200, 50);
+    broadcastState();
 }
 
 void relayToggle(int relay) {
@@ -493,9 +571,22 @@ void eepromState() {
     relayStates[0] = (r1 == HIGH);
     relayStates[1] = (r2 == HIGH);
 
+    uint8_t storedLast = EEPROM.read(EEPROM_LAST_ACTIVE_DIMM);
+    if (storedLast > DIMMER_MIN && storedLast <= DIMMER_MAX) {
+        lastActiveSpeed = storedLast;
+    } else {
+        lastActiveSpeed = DIMMER_MAX;
+    }
+
     uint8_t storedDimmer = EEPROM.read(EEPROM_DIMMER);
     dimm_value = (storedDimmer <= DIMMER_MAX) ? storedDimmer : DIMMER_MAX;
-    triacState = (EEPROM.read(EEPROM_TRIAC_STATE) == 1 || dimm_value > 0);
+    if (dimm_value > DIMMER_MIN) {
+        lastActiveSpeed = dimm_value;
+    }
+    triacState = (EEPROM.read(EEPROM_TRIAC_STATE) == 1 && dimm_value > DIMMER_MIN);
+    if (!triacState) {
+        dimm_value = DIMMER_MIN;
+    }
 }
 
 // Forward Declaration for AP Mode trigger
@@ -510,24 +601,17 @@ void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState
             relayToggle(1);
         } else if (pin == SwitchPin2) {
             relayToggle(2);
-        } else if (pin == FanSwitchPin) {
-            triacOnOff();
         } else if (pin == DimmerDownPin) {
             dimm_Dn();
         } else if (pin == DimmerUpPin) {
             dimm_Up();
         }
-    } 
+    }
     else if (eventType == AceButton::kEventLongPressed) {
         if (pin == DimmerDownPin) {
-            setDimmerLevel(DIMMER_MIN);
-            logMessage(">> Long Press: Dimmer set to MIN");
+            handleDimDownLongPress();
         } else if (pin == DimmerUpPin) {
-            setDimmerLevel(DIMMER_MAX);
-            logMessage(">> Long Press: Dimmer set to MAX");
-        } else if (pin == FanSwitchPin) {
-            logMessage(">> Long Press detected on Fan Switch: Forcing AP Setup Mode...");
-            enterAPMode();
+            handleDimUpLongPress();
         }
     }
 }
@@ -547,6 +631,7 @@ void enterAPMode() {
     logMessage(">> AP SSID:     " + String(apSsid));
     logMessage(">> AP Password: " + String(apPass));
     logMessage(">> AP IP Addr:  " + WiFi.softAPIP().toString());
+    beepBuzzer(BUZZER_FREQ + 500, 180);
 
     webSocket.close();
     server.stop();
@@ -616,7 +701,7 @@ void reconnectMQTT() {
             if (mqttClient.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {
                 mqttClient.subscribe(mqtt_topic_cmd.c_str());
                 logMessage(">> MQTT Connected & Subscribed!");
-                broadcastState(); 
+                broadcastState();
             } else {
                 logMessage(">> MQTT Connection failed, will retry...");
             }
@@ -669,6 +754,7 @@ void handleCommand(String cmd) {
     else if (cmd == "DIMM_DN") dimm_Dn();
     else if (cmd == "ALL_ON") { setRelayState(1, true); setRelayState(2, true); setDimmerLevel(DIMMER_MAX); }
     else if (cmd == "ALL_OFF") { setRelayState(1, false); setRelayState(2, false); setDimmerLevel(DIMMER_MIN); }
+    else if (cmd == "AP_MODE") { enterAPMode(); }
     else if (cmd == "STATUS") {
         logMessage(">> [STATUS REQUEST] Refreshing States...");
         if (!mqttClient.connected()) {
@@ -701,14 +787,15 @@ void setup() {
     pinMode(RelayPin1, OUTPUT);
     pinMode(RelayPin2, OUTPUT);
     pinMode(TriacPin, OUTPUT);
+    pinMode(BuzzerPin, OUTPUT);
     digitalWrite(RelayPin1, HIGH);
     digitalWrite(RelayPin2, HIGH);
     digitalWrite(TriacPin, LOW);
+    digitalWrite(BuzzerPin, LOW);
 
     pinMode(ZeroCrossPin, INPUT_PULLUP);
     pinMode(SwitchPin1, INPUT_PULLUP);
     pinMode(SwitchPin2, INPUT_PULLUP);
-    pinMode(FanSwitchPin, INPUT_PULLUP);
     pinMode(DimmerDownPin, INPUT_PULLUP);
     pinMode(DimmerUpPin, INPUT_PULLUP);
 
@@ -719,7 +806,6 @@ void setup() {
 
     buttonRelay1.init(SwitchPin1);
     buttonRelay2.init(SwitchPin2);
-    buttonFanOnOff.init(FanSwitchPin);
     buttonDimDown.init(DimmerDownPin);
     buttonDimUp.init(DimmerUpPin);
 
@@ -757,6 +843,7 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
         logMessage(">> WiFi Connected Successfully!");
         logMessage(">> Local IP Address: " + WiFi.localIP().toString());
+        beepBuzzer(BUZZER_FREQ + 300, 80);
     } else {
         logMessage(">> WiFi Connection Failed. Entering background retry mode...");
     }
@@ -814,9 +901,9 @@ void loop() {
         server.handleClient();
         buttonRelay1.check();
         buttonRelay2.check();
-        buttonFanOnOff.check();
         buttonDimDown.check();
         buttonDimUp.check();
+        timer.tick();
         return;
     }
 
@@ -833,7 +920,6 @@ void loop() {
 
     buttonRelay1.check();
     buttonRelay2.check();
-    buttonFanOnOff.check();
     buttonDimDown.check();
     buttonDimUp.check();
 
