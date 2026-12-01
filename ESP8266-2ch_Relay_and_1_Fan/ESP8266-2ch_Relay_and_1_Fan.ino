@@ -1,3 +1,4 @@
+// #define ENABLE_DEBUG
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -264,10 +265,10 @@ auto timer = timer_create_default();
 #define DIMMER_MAX 9
 
 // --- AceButton Instances ---
-AceButton buttonRelay1(SwitchPin1, HIGH);
-AceButton buttonRelay2(SwitchPin2, HIGH);
-AceButton buttonDimDown(DimmerDownPin, HIGH);
-AceButton buttonDimUp(DimmerUpPin, HIGH);
+AceButton buttonRelay1;
+AceButton buttonRelay2;
+AceButton buttonDimDown;
+AceButton buttonDimUp;
 
 // --- Web Server, WebSocket & MQTT ---
 ESP8266WebServer server(80);
@@ -316,7 +317,6 @@ void eepromState();
 bool sendPeriodicStatus(void*);
 void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState);
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
-String getStateJson();
 
 // --- Non-Blocking Buzzer Feedback ---
 bool stopBuzzerTask(void*) {
@@ -376,6 +376,7 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
         #connectionStatus { font-weight: bold; padding: 5px 10px; border-radius: 4px; display: inline-block; }
         .status-disconnected { background: #ffebee; color: #c62828; }
         .status-connected { background: #e8f5e9; color: #2e7d32; }
+        .dimmer-val { font-weight: bold; min-width: 55px; text-align: center; font-size: 14px; }
     </style>
 </head>
 <body>
@@ -398,7 +399,8 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
         <div class="row">
             <button onclick="sendCommand('DIMMER 0')">MIN (0)</button>
             <button onclick="sendCommand('DIMM_DN')">Step -</button>
-            <input type="range" id="dimmerSlider" class="flex-fill" min="0" max="9" value="0" onchange="onSliderChange(this.value)">
+            <input type="range" id="dimmerSlider" class="flex-fill" min="0" max="9" value="0" oninput="onSliderPreview(this.value)" onchange="onSliderChange(this.value)">
+            <span id="dimmerReadout" class="dimmer-val">Lvl: 0</span>
             <button onclick="sendCommand('DIMM_UP')">Step +</button>
             <button onclick="sendCommand('DIMMER 9')">MAX (9)</button>
         </div>
@@ -424,38 +426,46 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
     function initWebSocket() {
         const wsHost = window.location.hostname || 'HomeAutomationController.local';
         ws = new WebSocket('ws://' + wsHost + ':81/');
-        
-        ws.onopen = function(event) {
+
+        ws.onopen = function() {
             reconnectAttempts = 0;
             updateConnectionBanner(true);
             appendConsole("Connected to ESP8266 WebSocket server.");
             sendCommand('STATUS');
         };
-        
-        ws.onclose = function(event) {
+
+        ws.onclose = function() {
             updateConnectionBanner(false);
             let timeout = Math.min(1000 * Math.pow(1.5, reconnectAttempts), 10000);
             appendConsole(`Disconnected. Reconnecting in ${Math.round(timeout/1000)}s...`);
             setTimeout(initWebSocket, timeout);
             reconnectAttempts++;
         };
-        
+
         ws.onmessage = function(event) {
             try {
                 const data = JSON.parse(event.data);
                 if (data.type === 'console_log') {
                     appendConsole(data.message);
                 } else {
-                    if (data.POWER1 !== undefined) updateRelayUI(1, data.POWER1 === 'ON');
-                    if (data.POWER2 !== undefined) updateRelayUI(2, data.POWER2 === 'ON');
-                    if (data.Dimmer !== undefined) {
-                        document.getElementById('dimmerSlider').value = data.Dimmer;
-                    }
+                    applyStatePayload(data);
                 }
             } catch (e) {
                 appendConsole(event.data);
             }
         };
+    }
+
+    function applyStatePayload(data) {
+        if (data.POWER1 !== undefined) updateRelayUI(1, String(data.POWER1).toUpperCase() === 'ON');
+        if (data.POWER2 !== undefined) updateRelayUI(2, String(data.POWER2).toUpperCase() === 'ON');
+        if (data.Dimmer !== undefined) {
+            const lvl = Number(data.Dimmer);
+            const slider = document.getElementById('dimmerSlider');
+            const readout = document.getElementById('dimmerReadout');
+            if (slider && !Number.isNaN(lvl)) slider.value = lvl;
+            if (readout && !Number.isNaN(lvl)) readout.innerText = `Lvl: ${lvl}`;
+        }
     }
 
     function updateConnectionBanner(connected) {
@@ -469,17 +479,26 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
         }
     }
 
-    function toggleRelay(relayNum) { 
-        sendCommand(`POWER${relayNum} ${relayStates[relayNum - 1] ? 'OFF' : 'ON'}`); 
+    function toggleRelay(relayNum) {
+        const nextState = !relayStates[relayNum - 1];
+        sendCommand(`POWER${relayNum} ${nextState ? 'ON' : 'OFF'}`);
     }
 
-    function onSliderChange(val) { 
-        sendCommand(`DIMMER ${val}`); 
+    function onSliderPreview(val) {
+        const readout = document.getElementById('dimmerReadout');
+        if (readout) readout.innerText = `Lvl: ${val}`;
+    }
+
+    function onSliderChange(val) {
+        onSliderPreview(val);
+        sendCommand(`DIMMER ${val}`);
     }
 
     function sendCommand(cmd) {
         if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({command: cmd}));
+        } else {
+            appendConsole("WebSocket not connected; cannot send: " + cmd);
         }
     }
 
@@ -851,11 +870,11 @@ void setupSinricPro() {
     }
 
     SinricPro.onConnected([]() {
-        logMessage(">> SinricPro Connected!");
+        logMessage(">> SinricPro Connected! Free heap: " + String(ESP.getFreeHeap()));
         scheduleSinricFanSync(true, true, SINRIC_FAN_RANGE_INSTANCE);
     });
     SinricPro.onDisconnected([]() {
-        logMessage(">> SinricPro Disconnected!");
+        logMessage(">> SinricPro Disconnected! Free heap: " + String(ESP.getFreeHeap()));
     });
 
     SinricPro.begin(sinric_app_key, sinric_app_secret);
@@ -882,7 +901,8 @@ void broadcastState() {
     String out;
     serializeJson(doc, out);
 
-    logMessage(">> STATE BROADCAST: " + out);
+    Serial.println(">> STATE BROADCAST: " + out);
+    webSocket.broadcastTXT(out);
 
     if (mqtt_enabled && mqttClient.connected()) {
         mqttClient.publish(mqtt_topic_state.c_str(), out.c_str());
@@ -984,6 +1004,7 @@ void handleDimDownLongPress() {
 
 // --- Relay Control ---
 void setRelayState(int relay, bool turnOn) {
+    if (relay < 1 || relay > 2) return;
     int pin = (relay == 1) ? RelayPin1 : RelayPin2;
     int addr = (relay == 1) ? EEPROM_RELAY1 : EEPROM_RELAY2;
     digitalWrite(pin, turnOn ? LOW : HIGH);
@@ -1001,18 +1022,17 @@ void setRelayState(int relay, bool turnOn) {
 }
 
 void relayToggle(int relay) {
-    int pin = (relay == 1) ? RelayPin1 : RelayPin2;
-    bool currentState = (digitalRead(pin) == LOW);
-    setRelayState(relay, !currentState);
+    if (relay < 1 || relay > 2) return;
+    setRelayState(relay, !relayStates[relay - 1]);
 }
 
 void eepromState() {
     uint8_t r1 = EEPROM.read(EEPROM_RELAY1);
     uint8_t r2 = EEPROM.read(EEPROM_RELAY2);
-    digitalWrite(RelayPin1, (r1 == HIGH) ? LOW : HIGH);
-    digitalWrite(RelayPin2, (r2 == HIGH) ? LOW : HIGH);
     relayStates[0] = (r1 == HIGH);
     relayStates[1] = (r2 == HIGH);
+    digitalWrite(RelayPin1, relayStates[0] ? LOW : HIGH);
+    digitalWrite(RelayPin2, relayStates[1] ? LOW : HIGH);
 
     uint8_t storedLast = EEPROM.read(EEPROM_LAST_ACTIVE_DIMM);
     if (storedLast > DIMMER_MIN && storedLast <= DIMMER_MAX) {
@@ -1034,6 +1054,7 @@ void eepromState() {
 
 void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState) {
     uint8_t pin = button->getPin();
+    logMessage("[BTN] pin=" + String(pin) + " evt=" + String(eventType) + " state=" + String(buttonState));
 
     if (eventType == AceButton::kEventPressed) {
         if (pin == SwitchPin1) {
@@ -1170,18 +1191,19 @@ void checkWiFiConnection() {
 }
 
 void reconnectMQTT() {
-    if (mqtt_enabled && !apModeActive && !mqttClient.connected() && WiFi.status() == WL_CONNECTED) {
-        static unsigned long lastRetry = 0;
-        if (millis() - lastRetry > 15000) {
-            lastRetry = millis();
-            String clientId = mdns_hostname + "-" + String(ESP.getChipId());
-            if (mqttClient.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {
-                mqttClient.subscribe(mqtt_topic_cmd.c_str());
-                logMessage(">> MQTT Connected & Subscribed!");
-                broadcastState();
-            } else {
-                logMessage(">> MQTT Connection failed, will retry...");
-            }
+    if (!mqtt_enabled || apModeActive || mqttClient.connected() || WiFi.status() != WL_CONNECTED) return;
+    if (sinric_enabled && sinricInitialized && !SinricPro.isConnected()) return;
+
+    static unsigned long lastRetry = 0;
+    if (millis() - lastRetry > 15000) {
+        lastRetry = millis();
+        String clientId = mdns_hostname + "-" + String(ESP.getChipId());
+        if (mqttClient.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {
+            mqttClient.subscribe(mqtt_topic_cmd.c_str());
+            logMessage(">> MQTT Connected & Subscribed!");
+            broadcastState();
+        } else {
+            logMessage(">> MQTT Connection failed (rc=" + String(mqttClient.state()) + "), will retry...");
         }
     }
 }
@@ -1202,9 +1224,16 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
     switch (type) {
         case WStype_DISCONNECTED:
             break;
-        case WStype_CONNECTED:
-            Serial.println("STATUS");
+        case WStype_CONNECTED: {
+            JsonDocument doc;
+            doc["POWER1"] = relayStates[0] ? "ON" : "OFF";
+            doc["POWER2"] = relayStates[1] ? "ON" : "OFF";
+            doc["Dimmer"] = dimm_value;
+            String out;
+            serializeJson(doc, out);
+            webSocket.sendTXT(num, out);
             break;
+        }
         case WStype_TEXT: {
             JsonDocument doc;
             DeserializationError error = deserializeJson(doc, payload, length);
@@ -1264,19 +1293,24 @@ void setup() {
     pinMode(SwitchPin1, INPUT_PULLUP);
     pinMode(SwitchPin2, INPUT_PULLUP);
     pinMode(DimmerDownPin, INPUT_PULLUP);
-    pinMode(DimmerUpPin, INPUT_PULLUP);
+    // GPIO16 (D0) lacks a standard internal pull-up; use an external 10k pull-up to 3.3V if active-low
+    pinMode(DimmerUpPin, INPUT);
 
     ButtonConfig* btnConfig = ButtonConfig::getSystemButtonConfig();
-    btnConfig->setFeature(ButtonConfig::kFeatureClick);
+    btnConfig->setEventHandler(handleButtonEvent);
     btnConfig->setFeature(ButtonConfig::kFeatureLongPress);
     btnConfig->setLongPressDelay(1000);
+    btnConfig->setDebounceDelay(50);
 
-    buttonRelay1.init(SwitchPin1);
-    buttonRelay2.init(SwitchPin2);
-    buttonDimDown.init(DimmerDownPin);
-    buttonDimUp.init(DimmerUpPin);
+    buttonRelay1.init(SwitchPin1, HIGH, 1);
+    buttonRelay2.init(SwitchPin2, HIGH, 2);
+    buttonDimDown.init(DimmerDownPin, HIGH, 3);
+    buttonDimUp.init(DimmerUpPin, HIGH, 4);
 
-    btnConfig->setEventHandler(handleButtonEvent);
+    buttonRelay1.setButtonConfig(btnConfig);
+    buttonRelay2.setButtonConfig(btnConfig);
+    buttonDimDown.setButtonConfig(btnConfig);
+    buttonDimUp.setButtonConfig(btnConfig);
 
     uint8_t firstBootFlag = EEPROM.read(EEPROM_FIRST_BOOT);
     if (firstBootFlag != 0x5A) {
