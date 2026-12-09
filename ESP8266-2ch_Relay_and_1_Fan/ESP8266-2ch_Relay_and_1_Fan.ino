@@ -10,161 +10,10 @@
 #include <EEPROM.h>
 #include <arduino-timer.h>
 #include <AceButton.h>
-#include <SinricPro.h>
-#include <SinricProSwitch.h>
-#include <Capabilities/PowerStateController.h>
-#include <Capabilities/RangeController.h>
-#include <Capabilities/PowerLevelController.h>
 
 using namespace ace_button;
 
-// --- Forward Declarations for SinricPro Fan Bridge ---
-extern uint8_t dimm_value;
-extern uint8_t lastActiveSpeed;
-extern volatile bool triacState;
-extern String sinric_fan_mode;
-extern bool pendingSinricPowerSync;
-extern bool pendingSinricRangeSync;
-extern bool pendingSinricPowerLevelSync;
-extern String pendingSinricRangeInstance;
-extern const char* SINRIC_FAN_RANGE_INSTANCE;
-extern const int SINRIC_FAN_RANGE_MIN;
-extern const int SINRIC_FAN_RANGE_MAX;
-extern const int SINRIC_FAN_DEFAULT_STEP;
-
-void logMessage(String msg);
-void setDimmerLevel(uint8_t val);
-void triacOn();
-void triacOff();
-void scheduleSinricFanSync(bool syncPower, bool syncRange, const String& inst);
-
-int stepToDimmerPercent(int stepVal) {
-  int s = constrain(stepVal, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-  if (s <= 0) return 0;
-  if (s >= SINRIC_FAN_RANGE_MAX) return 100;
-  return constrain((s * 100 + (SINRIC_FAN_RANGE_MAX / 2)) / SINRIC_FAN_RANGE_MAX, 1, 99);
-}
-
-int dimmerPercentToStep(int pctVal) {
-  int p = constrain(pctVal, 0, 100);
-  if (p <= 0) return 0;
-  return constrain(((p - 1) * SINRIC_FAN_RANGE_MAX) / 100 + 1, 1, SINRIC_FAN_RANGE_MAX);
-}
-
-int resolveSlaveStepFromPowerLevel(int incomingLevel) {
-  int slaveStep = 0;
-  if (sinric_fan_mode == "dimmer") {
-    slaveStep = dimmerPercentToStep(incomingLevel);
-  } else {
-    slaveStep = constrain(incomingLevel, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-  }
-  return constrain(slaveStep, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-}
-
-// Single-file custom device supporting PowerStateController + RangeController (0-9) + PowerLevelController (0-100% <-> 0-9) for SINRICPRO_5_0_0
-class CustomRangeFan : public SinricProDevice,
-                       public SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>,
-                       public SINRICPRO_5_0_0::RangeController<CustomRangeFan>,
-                       public SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan> {
-  friend class SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>;
-  friend class SINRICPRO_5_0_0::RangeController<CustomRangeFan>;
-  friend class SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan>;
-public:
-  CustomRangeFan(const String &deviceId) : SinricProDevice(deviceId, "CustomRangeFan") {}
-
-  bool handleRequest(SINRICPRO_5_0_0::SinricProRequest &request) override {
-    String inst = request.instance.length() > 0 ? request.instance : String(SINRIC_FAN_RANGE_INSTANCE);
-
-    if (request.action == "setPowerLevel") {
-      int incoming = request.request_value["powerLevel"].is<int>()
-                         ? request.request_value["powerLevel"].as<int>()
-                         : ((sinric_fan_mode == "dimmer") ? stepToDimmerPercent(dimm_value) : (int)dimm_value);
-
-      if (sinric_fan_mode == "dimmer") {
-        int mappedStep = dimmerPercentToStep(incoming);
-        setDimmerLevel((uint8_t)mappedStep);
-        request.response_value["powerLevel"] = stepToDimmerPercent(dimm_value);
-      } else {
-        int targetStep = resolveSlaveStepFromPowerLevel(incoming);
-        logMessage("[Sinric setPowerLevel] mode=fan in=" + String(incoming) + " -> step=" + String(targetStep));
-        setDimmerLevel((uint8_t)targetStep);
-        request.response_value["powerLevel"] = (int)dimm_value;
-      }
-
-      scheduleSinricFanSync(true, true, inst);
-      return true;
-    }
-
-    if (request.action == "adjustPowerLevel") {
-      int delta = request.request_value["powerLevelDelta"].is<int>()
-                      ? request.request_value["powerLevelDelta"].as<int>()
-                      : 0;
-
-      if (sinric_fan_mode == "dimmer") {
-        int curPct = triacState ? stepToDimmerPercent(dimm_value) : 0;
-        int nextPct = constrain(curPct + delta, 0, 100);
-        setDimmerLevel((uint8_t)dimmerPercentToStep(nextPct));
-        request.response_value["powerLevel"] = stepToDimmerPercent(dimm_value);
-      } else {
-        int nextStep = constrain((int)dimm_value + delta, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-        logMessage("[Sinric adjustPowerLevel] mode=fan delta=" + String(delta) + " -> step=" + String(nextStep));
-        setDimmerLevel((uint8_t)nextStep);
-        request.response_value["powerLevel"] = (int)dimm_value;
-      }
-
-      scheduleSinricFanSync(true, true, inst);
-      return true;
-    }
-
-    if (request.action == "setRangeValue") {
-      int val = request.request_value["rangeValue"].is<int>()
-                    ? request.request_value["rangeValue"].as<int>()
-                    : (int)dimm_value;
-      logMessage("[Sinric setRangeValue] inst=" + inst + " val=" + String(val));
-
-      setDimmerLevel((uint8_t)constrain(val, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX));
-      request.response_value["rangeValue"] = (int)dimm_value;
-
-      scheduleSinricFanSync(true, true, inst);
-      return true;
-    }
-
-    if (request.action == "adjustRangeValue") {
-      int delta = request.request_value["rangeValueDelta"].is<int>()
-                      ? request.request_value["rangeValueDelta"].as<int>()
-                      : 0;
-      int nextVal = constrain((int)dimm_value + delta, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-      logMessage("[Sinric adjustRangeValue] inst=" + inst + " delta=" + String(delta) + " -> " + String(nextVal));
-
-      setDimmerLevel((uint8_t)nextVal);
-      request.response_value["rangeValue"] = (int)dimm_value;
-
-      scheduleSinricFanSync(true, true, inst);
-      return true;
-    }
-
-    if (SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>::handlePowerStateController(request)) {
-      return true;
-    }
-    if (SINRICPRO_5_0_0::RangeController<CustomRangeFan>::handleRangeController(request)) {
-      return true;
-    }
-    if (SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan>::handlePowerLevelController(request)) {
-      return true;
-    }
-    return SinricProDevice::handleRequest(request);
-  }
-};
-
-class SinricProHelper : public SINRICPRO_5_0_0::SinricProClass {
-public:
-  template <typename DeviceType>
-  DeviceType& registerDevice(const String &deviceId) {
-    return add<DeviceType>(deviceId);
-  }
-};
-
-// --- Default Fallback Credentials, Hostname & SinricPro ---
+// --- Default Fallback Credentials & Hostname ---
 const char* DEFAULT_HOSTNAME = "HomeAutomationController";
 const char* DEFAULT_SSID = "ash_jio_2G";
 const char* DEFAULT_PASSWORD = "ThundersnO0w@,,#";
@@ -177,17 +26,8 @@ const char* DEFAULT_MQTT_PASS = "admin1234S";
 const char* DEFAULT_MQTT_TOPIC_CMD = "home/esp8266/command";
 const char* DEFAULT_MQTT_TOPIC_STATE = "home/esp8266/state";
 
-const bool  DEFAULT_SINRIC_ENABLED = true;
-const char* DEFAULT_SINRIC_APP_KEY = "167aca6d-6a18-4130-87a0-4eb35903e60b";
-const char* DEFAULT_SINRIC_APP_SECRET = "fc5c8d46-ac77-4f95-86ea-a4720be13ab6-ed999d04-2a0b-4335-ba52-7112f10d2f4d";
-const char* DEFAULT_SINRIC_RELAY1_ID = "6b087b4b7tg4ce9fd668ec20";
-const char* DEFAULT_SINRIC_RELAY2_ID = "6b087b4b7d04ce9fd668ec20";
-const char* DEFAULT_SINRIC_FAN_ID = "6b08870e7d04ce9fd669007d";
-const char* DEFAULT_SINRIC_FAN_MODE = "fan";
-const char* SINRIC_FAN_RANGE_INSTANCE = "rangeInstance1";
-const int   SINRIC_FAN_RANGE_MIN = 0;
-const int   SINRIC_FAN_RANGE_MAX = 9;
-const int   SINRIC_FAN_DEFAULT_STEP = 5;
+const char* DEFAULT_WEB_USER = "admin";
+const char* DEFAULT_WEB_PASS = "admin1234S";
 
 // --- Runtime Configuration Variables ---
 String mdns_hostname;
@@ -200,31 +40,18 @@ String mqtt_user;
 String mqtt_pass;
 String mqtt_topic_cmd;
 String mqtt_topic_state;
+String stored_web_user;
+String stored_web_pass;
 
-bool sinric_enabled;
-String sinric_app_key;
-String sinric_app_secret;
-String sinric_relay_ids[2];
-String sinric_fan_id;
-String sinric_fan_mode;
-
-// --- Controller State ---
+// --- Controller State (2 Relays + Fan Dimmer 0..9) ---
 bool relayStates[2] = {false, false};
 uint8_t dimm_value = 0;      // 0 to 9
 uint8_t lastActiveSpeed = 9; // Remembered non-zero speed (1 to 9)
 volatile bool triacState = false;
 
-bool sinricInitialized = false;
-CustomRangeFan* sinricFanDevice = nullptr;
-bool pendingSinricPowerSync = false;
-bool pendingSinricRangeSync = false;
-bool pendingSinricPowerLevelSync = false;
-String pendingSinricRangeInstance = SINRIC_FAN_RANGE_INSTANCE;
-unsigned long lastSinricEventFlush = 0;
-
 // 10 stages (0 to 9) mapped to microsecond delays from Zero Cross
 const uint16_t spd[10] = {
-    8500, // Stage 0: Min Brightness / Lowest Speed (~8.5ms delay)
+    8500, // Stage 0: Lowest Speed (~8.5ms delay)
     7700, // Stage 1
     6900, // Stage 2
     6100, // Stage 3
@@ -233,33 +60,36 @@ const uint16_t spd[10] = {
     3700, // Stage 6
     2900, // Stage 7
     2100, // Stage 8
-    800   // Stage 9: Max Brightness / Full ON (~0.8ms delay)
+    800   // Stage 9: Highest Speed (~0.8ms delay)
 };
 
 auto timer = timer_create_default();
 
-// --- Pin Definitions using D0 to D8 board labels ---
-#define DimmerUpPin    D0  // GPIO 16
-#define RelayPin1      D1  // GPIO 5  - Relay Out 1
-#define RelayPin2      D2  // GPIO 4  - Relay Out 2
-#define ZeroCrossPin   D3  // GPIO 0  - Zero Cross Detect
-#define DimmerDownPin  D4  // GPIO 2
-#define SwitchPin1     D5  // GPIO 14 - Wall Switch for Relay 1
-#define SwitchPin2     D6  // GPIO 12 - Wall Switch for Relay 2
-#define BuzzerPin      D7  // GPIO 13 - Piezo Buzzer Output (replaces FanSwitchPin)
-#define TriacPin       D8  // GPIO 15 - Triac Gate Output
+// --- ESP8266 Pin Definitions (2 Relays, 2 Switches, Dimmer, Zero-Cross, Buzzer, Triac) ---
+#define RelayPin1      5   // D1 - Relay Out 1 (Active-LOW)
+#define RelayPin2      4   // D2 - Relay Out 2 (Active-LOW)
+
+#define SwitchPin1     14  // D5 - Wall Switch for Relay 1
+#define SwitchPin2     12  // D6 - Wall Switch for Relay 2
+
+#define DimmerDownPin  13  // D7 - Dimmer Step Down Button
+#define DimmerUpPin    3   // RX - Dimmer Step Up Button
+#define ZeroCrossPin   2   // D4 - Zero Cross Detect
+#define BuzzerPin      16  // D0 - Piezo Buzzer Output
+#define TriacPin       15  // D8 - Triac Gate Output
 
 #define BUZZER_FREQ    2400
 
-// --- EEPROM Configuration Storage Layout (512 bytes) ---
+// --- EEPROM Layout (1024 bytes) ---
+#define EEPROM_TOTAL_SIZE        1024
 #define EEPROM_RELAY1            0
 #define EEPROM_RELAY2            1
 #define EEPROM_DIMMER            7
 #define EEPROM_TRIAC_STATE       8
 #define EEPROM_LAST_ACTIVE_DIMM  9  // Remembered non-zero speed (1..9)
-#define EEPROM_FIRST_BOOT        10 // 1 byte flag (0xFF = unconfigured first boot, 0x5A = configured)
+#define EEPROM_FIRST_BOOT        10 // 0x5A = configured
 #define EEPROM_CFG_START         16
-#define EEPROM_CFG_SIZE          496
+#define EEPROM_CFG_SIZE          1008
 
 #define DIMMER_MIN 0
 #define DIMMER_MAX 9
@@ -276,6 +106,9 @@ WebSocketsServer webSocket(81);
 WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
 
+// --- WebSocket Authentication State Tracking ---
+bool wsAuthenticated[10] = {false};
+
 // --- Serial Buffering State ---
 String serialBuffer = "";
 unsigned long lastCharTime = 0;
@@ -289,19 +122,29 @@ unsigned long wifiDisconnectedStartTime = 0;
 const unsigned long WIFI_AP_FALLBACK_TIMEOUT = 600000; // 10 minutes
 bool apModeActive = false;
 
+// --- GPIO 0 Button Press States (3s AP Mode & 10s Factory Reset) ---
+const int CONFIG_BUTTON_PIN = 0;
+unsigned long buttonPressStartTime = 0;
+bool buttonStateLast = HIGH;
+const unsigned long LONG_PRESS_DURATION = 3000;       // 3 seconds for AP Mode
+const unsigned long VERY_LONG_PRESS_DURATION = 10000; // 10 seconds for Factory Reset
+bool apTriggered = false;
+bool factoryResetTriggered = false;
+
 // Forward declarations
 void loadConfig();
-void saveConfig(String host, String ssid, String pass, bool mEn, String srv, int prt, String usr, String pwd, String tCmd, String tState, bool sEn, String sKey, String sSec, String sR1, String sR2, String sFan, String sFanMode);
+void saveConfig(String host, String ssid, String pass, bool mEn, String srv, int prt, String usr, String pwd, String tCmd, String tState, String wUser, String wPass);
 void setupMDNS();
-void setupSinricPro();
-void flushSinricFanEvents();
 void handleCommand(String cmd);
 void reconnectMQTT();
 void callbackMQTT(char* topic, byte* payload, unsigned int length);
 void logMessage(String msg);
 void broadcastState();
 void checkWiFiConnection();
+void checkButton();
 void enterAPMode();
+void performFactoryReset();
+void setupOTARoutes(bool requireAuth);
 void setRelayState(int relay, bool turnOn);
 void relayToggle(int relay);
 void setDimmerLevel(uint8_t val);
@@ -330,23 +173,20 @@ void beepBuzzer(uint16_t freq, unsigned long durationMs) {
     timer.in(durationMs, stopBuzzerTask);
 }
 
-// --- Phase Control: Hardware Timer 1 Callback (Fires Triac Pulse) ---
-void IRAM_ATTR onTimer1Fire()
-{
+// --- Phase Control: ESP8266 Timer1 Callback (Fires Triac Pulse) ---
+// With TIM_DIV16 (80 MHz / 16 = 5 MHz -> 0.2 us per tick), 1 us = 5 ticks
+void IRAM_ATTR onTimer1Fire() {
     digitalWrite(TriacPin, HIGH);
-    os_delay_us(30);
+    delayMicroseconds(30);
     digitalWrite(TriacPin, LOW);
-    timer1_disable();
 }
 
-// --- Zero-Cross Interrupt (Arms Hardware Timer 1 instantly) ---
-void IRAM_ATTR handleZeroCross()
-{
-  if (triacState && dimm_value > 0)
-  {
-    timer1_write(spd[dimm_value] * 5);
-    timer1_enable(TIM_DIV16, TIM_EDGE, TIM_SINGLE);
-  }
+// --- Zero-Cross Interrupt (Arms ESP8266 Timer1) ---
+void IRAM_ATTR handleZeroCross() {
+    if (triacState && dimm_value > 0 && dimm_value <= DIMMER_MAX) {
+        uint32_t ticks = (uint32_t)spd[dimm_value] * 5UL;
+        timer1_write(ticks);
+    }
 }
 
 // --- Main Dashboard HTML Template with WebSocket Client ---
@@ -430,8 +270,13 @@ const char MAIN_PAGE[] PROGMEM = R"rawliteral(
         ws.onopen = function() {
             reconnectAttempts = 0;
             updateConnectionBanner(true);
-            appendConsole("Connected to ESP8266 WebSocket server.");
-            sendCommand('STATUS');
+            appendConsole("Connected. Authenticating WebSocket...");
+            ws.send(JSON.stringify({
+                auth: {
+                    user: "{{WEB_USER}}",
+                    pass: "{{WEB_PASS}}"
+                }
+            }));
         };
 
         ws.onclose = function() {
@@ -542,12 +387,23 @@ const char CONFIG_PAGE[] PROGMEM = R"rawliteral(
         .container { width: 100%; max-width: 500px; background: #ffffff; border-radius: 8px; padding: 20px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
         h2 { text-align: center; margin-top: 0; color: #333; }
         .back-link { display: inline-block; margin-bottom: 15px; text-decoration: none; color: #007bff; font-weight: bold; font-size: 14px; }
+        .back-link:hover { text-decoration: underline; }
         label { font-weight: bold; font-size: 13px; color: #555; display: block; margin-top: 10px; }
-        input[type="text"], input[type="password"], input[type="number"], select { padding: 8px; border: 1px solid #ccc; border-radius: 4px; width: 100%; box-sizing: border-box; margin-top: 5px; margin-bottom: 5px; }
+        input[type="text"], input[type="password"], input[type="number"], input[type="file"], select { padding: 8px; border: 1px solid #ccc; border-radius: 4px; width: 100%; box-sizing: border-box; margin-top: 5px; margin-bottom: 5px; }
         .section-header-row { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; margin-bottom: 8px; }
         .section-header-row h3 { margin: 0; color: #333; }
         .checkbox-container { display: flex; align-items: center; gap: 6px; font-weight: bold; font-size: 13px; color: #333; cursor: pointer; }
-        button { width: 100%; padding: 12px; font-size: 15px; border-radius: 4px; border: none; cursor: pointer; background-color: #28a745; color: white; font-weight: bold; margin-top: 15px; }
+        .checkbox-container input { transform: scale(1.2); cursor: pointer; }
+        hr { border: 0; border-top: 1px solid #eee; margin: 20px 0; }
+        button { width: 100%; padding: 12px; font-size: 15px; border-radius: 4px; border: none; cursor: pointer; background-color: #28a745; color: white; font-weight: bold; margin-top: 15px; transition: 0.2s; }
+        button:hover { background-color: #218838; }
+        .btn-primary { background-color: #007bff; color: #fff; }
+        .btn-primary:hover { background-color: #0056b3; }
+        .btn-warning { background-color: #ffc107; color: #000; }
+        .btn-warning:hover { background-color: #e0a800; }
+        .btn-danger { background-color: #dc3545; color: #fff; }
+        .btn-danger:hover { background-color: #c82333; }
+        #otaStatus { margin-top: 10px; font-weight: bold; font-size: 13px; color: #007bff; text-align: center; }
     </style>
 </head>
 <body>
@@ -555,11 +411,11 @@ const char CONFIG_PAGE[] PROGMEM = R"rawliteral(
     <a href="/" class="back-link">&larr; Back to Dashboard</a>
     <h2>Device Configuration</h2>
     <form action="/save-settings" method="POST">
-        <h3>Wi-Fi Settings</h3>
+        <h3>Wi-Fi & Network Settings</h3>
         <label>Wi-Fi SSID:</label><input type="text" name="wifi_ssid" id="cfg_ssid">
         <label>Wi-Fi Password:</label><input type="password" name="wifi_pass" id="cfg_pass_wifi">
         <label>mDNS Hostname (.local):</label><input type="text" name="mdns_hostname" id="cfg_hostname" placeholder="HomeAutomationController">
-        <hr style="border:0; border-top:1px solid #eee; margin:20px 0;">
+        <hr>
         <div class="section-header-row">
             <h3>MQTT Settings</h3>
             <label class="checkbox-container"><input type="checkbox" name="mqtt_enabled" id="cfg_mqtt_enabled"> Enable MQTT</label>
@@ -570,23 +426,26 @@ const char CONFIG_PAGE[] PROGMEM = R"rawliteral(
         <label>MQTT Password:</label><input type="password" name="mqtt_pass" id="cfg_pass">
         <label>Command Topic:</label><input type="text" name="mqtt_topic_cmd" id="cfg_tcmd">
         <label>State Topic:</label><input type="text" name="mqtt_topic_state" id="cfg_tstate">
-        <hr style="border:0; border-top:1px solid #eee; margin:20px 0;">
-        <div class="section-header-row">
-            <h3>SinricPro Settings</h3>
-            <label class="checkbox-container"><input type="checkbox" name="sinric_enabled" id="cfg_sinric_enabled"> Enable SinricPro</label>
-        </div>
-        <label>Sinric App Key:</label><input type="text" name="sinric_app_key" id="cfg_sinric_app_key">
-        <label>Sinric App Secret:</label><input type="password" name="sinric_app_secret" id="cfg_sinric_app_secret">
-        <label>Relay 1 Device ID:</label><input type="text" name="sinric_relay1_id" id="cfg_sinric_r1">
-        <label>Relay 2 Device ID:</label><input type="text" name="sinric_relay2_id" id="cfg_sinric_r2">
-        <label>Fan / Dimmer Device ID:</label><input type="text" name="sinric_fan_id" id="cfg_sinric_fan">
-        <label>Fan / Dimmer Mode:</label>
-        <select name="sinric_fan_mode" id="cfg_sinric_fan_mode">
-            <option value="fan">Fan (0-9 Range / PowerLevel)</option>
-            <option value="dimmer">Dimmer (0-100% mapped to 0-9)</option>
-        </select>
+        <hr>
+        <h3>Web Login Security</h3>
+        <label>Web Username:</label><input type="text" name="web_user" id="cfg_wuser">
+        <label>Web Password:</label><input type="password" name="web_pass" id="cfg_wpass">
         <button type="submit">Save & Reboot</button>
     </form>
+
+    <hr>
+    <h3>Firmware Update (OTA)</h3>
+    <form method="POST" action="/update" enctype="multipart/form-data" onsubmit="document.getElementById('otaStatus').innerText = 'Uploading & Flashing Firmware... Do not power off!';">
+        <label>Select Compiled Firmware (.bin):</label>
+        <input type="file" name="update" accept=".bin" required>
+        <button type="submit" class="btn-primary">Upload & Flash Firmware</button>
+        <div id="otaStatus"></div>
+    </form>
+
+    <hr>
+    <h3>Device Actions</h3>
+    <button type="button" class="btn-warning" onclick="if(confirm('Reboot into AP Mode?')) location.href='/reboot-ap'">Reboot to AP Mode</button>
+    <button type="button" class="btn-danger" onclick="if(confirm('WARNING: This will erase all settings and factory reset! Continue?')) location.href='/factory-reset'">Factory Reset</button>
 </div>
 <script>
     fetch('/get-config').then(res => res.json()).then(data => {
@@ -600,13 +459,8 @@ const char CONFIG_PAGE[] PROGMEM = R"rawliteral(
         document.getElementById('cfg_pass').value = data.pass;
         document.getElementById('cfg_tcmd').value = data.tcmd;
         document.getElementById('cfg_tstate').value = data.tstate;
-        document.getElementById('cfg_sinric_enabled').checked = !!data.sinric_enabled;
-        document.getElementById('cfg_sinric_app_key').value = data.sinric_app_key || '';
-        document.getElementById('cfg_sinric_app_secret').value = data.sinric_app_secret || '';
-        document.getElementById('cfg_sinric_r1').value = data.sinric_relay1_id || '';
-        document.getElementById('cfg_sinric_r2').value = data.sinric_relay2_id || '';
-        document.getElementById('cfg_sinric_fan').value = data.sinric_fan_id || '';
-        document.getElementById('cfg_sinric_fan_mode').value = data.sinric_fan_mode || 'fan';
+        document.getElementById('cfg_wuser').value = data.wuser || 'admin';
+        document.getElementById('cfg_wpass').value = data.wpass || 'admin1234S';
     });
 </script>
 </body>
@@ -634,63 +488,61 @@ String sanitizeHostname(String rawHost) {
     return clean;
 }
 
-String normalizeFanMode(String modeVal) {
-    modeVal.trim();
-    modeVal.toLowerCase();
-    if (modeVal != "dimmer" && modeVal != "fan") {
-        return String(DEFAULT_SINRIC_FAN_MODE);
-    }
-    return modeVal;
+void setDefaultConfig() {
+    mdns_hostname = DEFAULT_HOSTNAME;
+    stored_ssid = DEFAULT_SSID;
+    stored_password = DEFAULT_PASSWORD;
+    mqtt_enabled = DEFAULT_MQTT_ENABLED;
+    mqtt_server = DEFAULT_MQTT_SERVER;
+    mqtt_port = DEFAULT_MQTT_PORT;
+    mqtt_user = DEFAULT_MQTT_USER;
+    mqtt_pass = DEFAULT_MQTT_PASS;
+    mqtt_topic_cmd = DEFAULT_MQTT_TOPIC_CMD;
+    mqtt_topic_state = DEFAULT_MQTT_TOPIC_STATE;
+    stored_web_user = DEFAULT_WEB_USER;
+    stored_web_pass = DEFAULT_WEB_PASS;
 }
 
 void loadConfig() {
     char buffer[EEPROM_CFG_SIZE];
-    for (int i = 0; i < EEPROM_CFG_SIZE; i++) buffer[i] = EEPROM.read(EEPROM_CFG_START + i);
+    for (int i = 0; i < EEPROM_CFG_SIZE; i++) {
+        buffer[i] = EEPROM.read(EEPROM_CFG_START + i);
+    }
+    buffer[EEPROM_CFG_SIZE - 1] = '\0';
 
     JsonDocument doc;
     DeserializationError error = deserializeJson(doc, buffer);
     if (error) {
-        mdns_hostname = DEFAULT_HOSTNAME;
-        stored_ssid = DEFAULT_SSID;
-        stored_password = DEFAULT_PASSWORD;
-        mqtt_enabled = DEFAULT_MQTT_ENABLED;
-        mqtt_server = DEFAULT_MQTT_SERVER;
-        mqtt_port = DEFAULT_MQTT_PORT;
-        mqtt_user = DEFAULT_MQTT_USER;
-        mqtt_pass = DEFAULT_MQTT_PASS;
-        mqtt_topic_cmd = DEFAULT_MQTT_TOPIC_CMD;
-        mqtt_topic_state = DEFAULT_MQTT_TOPIC_STATE;
-        sinric_enabled = DEFAULT_SINRIC_ENABLED;
-        sinric_app_key = DEFAULT_SINRIC_APP_KEY;
-        sinric_app_secret = DEFAULT_SINRIC_APP_SECRET;
-        sinric_relay_ids[0] = DEFAULT_SINRIC_RELAY1_ID;
-        sinric_relay_ids[1] = DEFAULT_SINRIC_RELAY2_ID;
-        sinric_fan_id = DEFAULT_SINRIC_FAN_ID;
-        sinric_fan_mode = DEFAULT_SINRIC_FAN_MODE;
-    } else {
-        mdns_hostname = sanitizeHostname(doc["host"] | DEFAULT_HOSTNAME);
-        stored_ssid = doc["ssid"] | DEFAULT_SSID;
-        stored_password = doc["pass"] | DEFAULT_PASSWORD;
-        mqtt_enabled = doc["mEn"] | DEFAULT_MQTT_ENABLED;
-        mqtt_server = doc["srv"] | DEFAULT_MQTT_SERVER;
-        mqtt_port = doc["prt"] | DEFAULT_MQTT_PORT;
-        mqtt_user = doc["usr"] | DEFAULT_MQTT_USER;
-        mqtt_pass = doc["pwd"] | DEFAULT_MQTT_PASS;
-        mqtt_topic_cmd = doc["tCmd"] | DEFAULT_MQTT_TOPIC_CMD;
-        mqtt_topic_state = doc["tState"] | DEFAULT_MQTT_TOPIC_STATE;
-        sinric_enabled = doc["sEn"] | DEFAULT_SINRIC_ENABLED;
-        sinric_app_key = doc["sKey"] | DEFAULT_SINRIC_APP_KEY;
-        sinric_app_secret = doc["sSec"] | DEFAULT_SINRIC_APP_SECRET;
-        sinric_relay_ids[0] = doc["sR1"] | DEFAULT_SINRIC_RELAY1_ID;
-        sinric_relay_ids[1] = doc["sR2"] | DEFAULT_SINRIC_RELAY2_ID;
-        sinric_fan_id = doc["sFan"] | DEFAULT_SINRIC_FAN_ID;
-        sinric_fan_mode = normalizeFanMode(doc["sMode"] | DEFAULT_SINRIC_FAN_MODE);
+        setDefaultConfig();
+        return;
+    }
+
+    mdns_hostname = sanitizeHostname(doc["host"] | DEFAULT_HOSTNAME);
+    stored_ssid = doc["ssid"] | DEFAULT_SSID;
+    stored_password = doc["pass"] | DEFAULT_PASSWORD;
+    mqtt_enabled = doc["mEn"] | DEFAULT_MQTT_ENABLED;
+    mqtt_server = doc["srv"] | DEFAULT_MQTT_SERVER;
+    mqtt_port = doc["prt"] | DEFAULT_MQTT_PORT;
+    mqtt_user = doc["usr"] | DEFAULT_MQTT_USER;
+    mqtt_pass = doc["pwd"] | DEFAULT_MQTT_PASS;
+    mqtt_topic_cmd = doc["tCmd"] | DEFAULT_MQTT_TOPIC_CMD;
+    mqtt_topic_state = doc["tState"] | DEFAULT_MQTT_TOPIC_STATE;
+    stored_web_user = doc["wUser"] | DEFAULT_WEB_USER;
+    stored_web_pass = doc["wPass"] | DEFAULT_WEB_PASS;
+
+    if (stored_web_user.length() == 0 || stored_web_user.length() > 32) {
+        stored_web_user = DEFAULT_WEB_USER;
+    }
+    if (stored_web_pass.length() == 0 || stored_web_pass.length() > 32) {
+        stored_web_pass = DEFAULT_WEB_PASS;
     }
 }
 
-void saveConfig(String host, String ssid, String pass, bool mEn, String srv, int prt, String usr, String pwd, String tCmd, String tState, bool sEn, String sKey, String sSec, String sR1, String sR2, String sFan, String sFanMode) {
+void saveConfig(String host, String ssid, String pass, bool mEn, String srv, int prt, String usr, String pwd, String tCmd, String tState, String wUser, String wPass) {
+    String cleanHost = sanitizeHostname(host);
+
     JsonDocument doc;
-    doc["host"] = sanitizeHostname(host);
+    doc["host"] = cleanHost;
     doc["ssid"] = ssid;
     doc["pass"] = pass;
     doc["mEn"] = mEn;
@@ -700,22 +552,27 @@ void saveConfig(String host, String ssid, String pass, bool mEn, String srv, int
     doc["pwd"] = pwd;
     doc["tCmd"] = tCmd;
     doc["tState"] = tState;
-    doc["sEn"] = sEn;
-    doc["sKey"] = sKey;
-    doc["sSec"] = sSec;
-    doc["sR1"] = sR1;
-    doc["sR2"] = sR2;
-    doc["sFan"] = sFan;
-    doc["sMode"] = normalizeFanMode(sFanMode);
+    doc["wUser"] = wUser;
+    doc["wPass"] = wPass;
 
     char buffer[EEPROM_CFG_SIZE];
-    serializeJson(doc, buffer);
+    memset(buffer, 0, EEPROM_CFG_SIZE);
+    serializeJson(doc, buffer, EEPROM_CFG_SIZE);
+
     for (int i = 0; i < EEPROM_CFG_SIZE; i++) {
         EEPROM.write(EEPROM_CFG_START + i, buffer[i]);
     }
 
     EEPROM.write(EEPROM_FIRST_BOOT, 0x5A);
     EEPROM.commit();
+}
+
+void performFactoryReset() {
+    for (int i = 0; i < EEPROM_TOTAL_SIZE; i++) {
+        EEPROM.write(i, 0xFF);
+    }
+    EEPROM.commit();
+    setDefaultConfig();
 }
 
 void setupMDNS() {
@@ -732,154 +589,6 @@ void setupMDNS() {
         mdnsStarted = false;
         logMessage(">> mDNS responder failed for hostname: " + mdns_hostname);
     }
-}
-
-void scheduleSinricFanSync(bool syncPower, bool syncRange, const String& inst) {
-    if (syncPower) pendingSinricPowerSync = true;
-    if (syncRange) {
-        pendingSinricRangeSync = true;
-        pendingSinricPowerLevelSync = true;
-        pendingSinricRangeInstance = inst.length() > 0 ? inst : String(SINRIC_FAN_RANGE_INSTANCE);
-    }
-}
-
-void flushSinricFanEvents() {
-    if (!sinric_enabled || !sinricInitialized || sinricFanDevice == nullptr || WiFi.status() != WL_CONNECTED) {
-        return;
-    }
-    if (!pendingSinricPowerSync && !pendingSinricRangeSync && !pendingSinricPowerLevelSync) {
-        return;
-    }
-    if (millis() - lastSinricEventFlush < 1100) {
-        return;
-    }
-
-    if (pendingSinricPowerSync) {
-        bool okPower = sinricFanDevice->sendPowerStateEvent(triacState, "PHYSICAL_INTERACTION");
-        logMessage("[Sinric Event] sendPowerStateEvent(" + String(triacState ? "true" : "false") + ") -> " + String(okPower ? "OK" : "SKIPPED/LIMIT"));
-        pendingSinricPowerSync = false;
-        lastSinricEventFlush = millis();
-        return;
-    }
-
-    if (pendingSinricRangeSync) {
-        if (sinric_fan_mode != "dimmer") {
-            bool okRange = sinricFanDevice->sendRangeValueEvent(pendingSinricRangeInstance, (int)dimm_value, "PHYSICAL_INTERACTION");
-            logMessage("[Sinric Event] sendRangeValueEvent(" + pendingSinricRangeInstance + ", " + String(dimm_value) + ") -> " + String(okRange ? "OK" : "SKIPPED/LIMIT"));
-        }
-        pendingSinricRangeSync = false;
-        lastSinricEventFlush = millis();
-        return;
-    }
-
-    if (pendingSinricPowerLevelSync) {
-        int levelVal = (sinric_fan_mode == "dimmer") ? stepToDimmerPercent(dimm_value) : (int)dimm_value;
-        bool okLevel = sinricFanDevice->sendPowerLevelEvent(levelVal, "PHYSICAL_INTERACTION");
-        logMessage("[Sinric Event] sendPowerLevelEvent(" + String(levelVal) + ") -> " + String(okLevel ? "OK" : "SKIPPED/LIMIT"));
-        pendingSinricPowerLevelSync = false;
-        lastSinricEventFlush = millis();
-    }
-}
-
-bool onSinricRelayPowerState(const String &deviceId, bool &state) {
-    for (int i = 0; i < 2; i++) {
-        if (sinric_relay_ids[i].length() > 0 && deviceId == sinric_relay_ids[i]) {
-            setRelayState(i + 1, state);
-            SinricProSwitch &relayDev = SinricPro[sinric_relay_ids[i]];
-            relayDev.sendPowerStateEvent(state);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool onSinricFanPowerState(const String &deviceId, bool &state) {
-    if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
-
-    if (state) {
-        triacOn();
-    } else {
-        triacOff();
-    }
-    state = triacState;
-    scheduleSinricFanSync(true, true, SINRIC_FAN_RANGE_INSTANCE);
-    return true;
-}
-
-bool onSinricFanRangeValue(const String &deviceId, const String &instance, int &rangeValue) {
-    if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
-    logMessage("[Sinric Range] id=" + deviceId + " inst=" + instance + " val=" + String(rangeValue));
-
-    setDimmerLevel((uint8_t)constrain(rangeValue, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX));
-    rangeValue = (int)dimm_value;
-    scheduleSinricFanSync(true, true, instance);
-    return true;
-}
-
-bool onSinricFanAdjustRangeValue(const String &deviceId, const String &instance, int &valueDelta) {
-    if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
-    logMessage("[Sinric AdjustRange] id=" + deviceId + " inst=" + instance + " delta=" + String(valueDelta));
-
-    int nextSpeed = constrain((int)dimm_value + valueDelta, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-    setDimmerLevel((uint8_t)nextSpeed);
-    valueDelta = (int)dimm_value;
-    scheduleSinricFanSync(true, true, instance);
-    return true;
-}
-
-bool onSinricFanPowerLevel(const String &deviceId, int &powerLevel) {
-    if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
-    logMessage("[Sinric PowerLevel] id=" + deviceId + " mode=" + sinric_fan_mode + " in=" + String(powerLevel));
-
-    if (sinric_fan_mode == "dimmer") {
-        int targetStep = dimmerPercentToStep(powerLevel);
-        setDimmerLevel((uint8_t)targetStep);
-        powerLevel = stepToDimmerPercent(dimm_value);
-    } else {
-        int targetStep = resolveSlaveStepFromPowerLevel(powerLevel);
-        setDimmerLevel((uint8_t)targetStep);
-        powerLevel = (int)dimm_value;
-    }
-
-    scheduleSinricFanSync(true, true, SINRIC_FAN_RANGE_INSTANCE);
-    return true;
-}
-
-void setupSinricPro() {
-    if (!sinric_enabled || sinricInitialized || apModeActive) return;
-    if (sinric_app_key.length() == 0 || sinric_app_secret.length() == 0) {
-        logMessage(">> SinricPro enabled, but App Key or App Secret is empty.");
-        return;
-    }
-
-    for (int i = 0; i < 2; i++) {
-        if (sinric_relay_ids[i].length() > 0) {
-            SinricProSwitch &relayDev = SinricPro[sinric_relay_ids[i]];
-            relayDev.onPowerState(onSinricRelayPowerState);
-        }
-    }
-
-    if (sinric_fan_id.length() > 0) {
-        sinricFanDevice = &reinterpret_cast<SinricProHelper&>(SinricPro).registerDevice<CustomRangeFan>(sinric_fan_id);
-        sinricFanDevice->onPowerState(onSinricFanPowerState);
-        sinricFanDevice->onRangeValue("", onSinricFanRangeValue);
-        sinricFanDevice->onRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanRangeValue);
-        sinricFanDevice->onAdjustRangeValue("", onSinricFanAdjustRangeValue);
-        sinricFanDevice->onAdjustRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanAdjustRangeValue);
-        sinricFanDevice->onPowerLevel(onSinricFanPowerLevel);
-    }
-
-    SinricPro.onConnected([]() {
-        logMessage(">> SinricPro Connected! Free heap: " + String(ESP.getFreeHeap()));
-        scheduleSinricFanSync(true, true, SINRIC_FAN_RANGE_INSTANCE);
-    });
-    SinricPro.onDisconnected([]() {
-        logMessage(">> SinricPro Disconnected! Free heap: " + String(ESP.getFreeHeap()));
-    });
-
-    SinricPro.begin(sinric_app_key, sinric_app_secret);
-    sinricInitialized = true;
-    logMessage(">> SinricPro 5.0.0 initialized (2 Relays + Fan/Dimmer mode: " + sinric_fan_mode + ").");
 }
 
 void logMessage(String msg) {
@@ -912,8 +621,14 @@ void broadcastState() {
 // --- Dimmer & Triac Control ---
 void setDimmerLevel(uint8_t val) {
     if (val > DIMMER_MAX) val = DIMMER_MAX;
+
+    if (val == DIMMER_MIN && dimm_value > DIMMER_MIN && dimm_value <= DIMMER_MAX) {
+        lastActiveSpeed = dimm_value;
+        EEPROM.write(EEPROM_LAST_ACTIVE_DIMM, lastActiveSpeed);
+    }
+
     dimm_value = val;
-    triacState = (dimm_value > 0);
+    triacState = (dimm_value > DIMMER_MIN);
 
     if (dimm_value > DIMMER_MIN) {
         lastActiveSpeed = dimm_value;
@@ -925,7 +640,6 @@ void setDimmerLevel(uint8_t val) {
     EEPROM.commit();
     logMessage(">> Dimmer set to: " + String(dimm_value) + " (Last active: " + String(lastActiveSpeed) + ")");
     broadcastState();
-    scheduleSinricFanSync(true, true, SINRIC_FAN_RANGE_INSTANCE);
 }
 
 void triacOn() {
@@ -962,10 +676,6 @@ void dimm_Dn() {
     }
 }
 
-// Long press on UP:
-// - If OFF: turn ON to remembered lastActiveSpeed
-// - If ON and < MAX: jump straight to MAX (9)
-// - If ON and already MAX (9): turn OFF (0)
 void handleDimUpLongPress() {
     if (!triacState) {
         logMessage(">> Long Press UP (OFF -> ON): Restoring speed " + String(lastActiveSpeed));
@@ -982,10 +692,6 @@ void handleDimUpLongPress() {
     }
 }
 
-// Long press on DOWN:
-// - If OFF: turn ON to remembered lastActiveSpeed
-// - If ON and > 1: jump straight to speed 1
-// - If ON and <= 1: turn OFF (0)
 void handleDimDownLongPress() {
     if (!triacState) {
         logMessage(">> Long Press DOWN (OFF -> ON): Restoring speed " + String(lastActiveSpeed));
@@ -1002,11 +708,12 @@ void handleDimDownLongPress() {
     }
 }
 
-// --- Relay Control ---
+// --- Relay Control (Active-LOW, 2 Channels) ---
 void setRelayState(int relay, bool turnOn) {
     if (relay < 1 || relay > 2) return;
     int pin = (relay == 1) ? RelayPin1 : RelayPin2;
     int addr = (relay == 1) ? EEPROM_RELAY1 : EEPROM_RELAY2;
+
     digitalWrite(pin, turnOn ? LOW : HIGH);
     EEPROM.write(addr, turnOn ? HIGH : LOW);
     EEPROM.commit();
@@ -1014,11 +721,6 @@ void setRelayState(int relay, bool turnOn) {
     logMessage(">> Relay " + String(relay) + " -> " + (turnOn ? "ON" : "OFF"));
     beepBuzzer(turnOn ? BUZZER_FREQ + 200 : BUZZER_FREQ - 200, 50);
     broadcastState();
-
-    if (sinric_enabled && sinricInitialized && sinric_relay_ids[relay - 1].length() > 0 && WiFi.status() == WL_CONNECTED) {
-        SinricProSwitch &relayDev = SinricPro[sinric_relay_ids[relay - 1]];
-        relayDev.sendPowerStateEvent(turnOn);
-    }
 }
 
 void relayToggle(int relay) {
@@ -1066,8 +768,7 @@ void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState
         } else if (pin == DimmerUpPin) {
             dimm_Up();
         }
-    }
-    else if (eventType == AceButton::kEventLongPressed) {
+    } else if (eventType == AceButton::kEventLongPressed) {
         if (pin == DimmerDownPin) {
             handleDimDownLongPress();
         } else if (pin == DimmerUpPin) {
@@ -1076,13 +777,101 @@ void handleButtonEvent(AceButton* button, uint8_t eventType, uint8_t buttonState
     }
 }
 
-void registerWebRoutes(bool inAPMode) {
-    server.on("/", [inAPMode]() {
-        if (inAPMode) server.send_P(200, "text/html", CONFIG_PAGE);
-        else server.send_P(200, "text/html", MAIN_PAGE);
+// --- GPIO 0 Button Handler (3s AP Mode & 10s Factory Reset) ---
+void checkButton() {
+    int currentState = digitalRead(CONFIG_BUTTON_PIN);
+
+    if (currentState == LOW && buttonStateLast == HIGH) {
+        buttonPressStartTime = millis();
+        buttonStateLast = LOW;
+        apTriggered = false;
+        factoryResetTriggered = false;
+    } else if (currentState == LOW && buttonStateLast == LOW) {
+        unsigned long heldTime = millis() - buttonPressStartTime;
+
+        if (heldTime >= VERY_LONG_PRESS_DURATION && !factoryResetTriggered) {
+            factoryResetTriggered = true;
+            logMessage(">> [FACTORY RESET] 10s Very Long Press detected! Erasing EEPROM and entering AP Mode...");
+            beepBuzzer(BUZZER_FREQ - 600, 250);
+            performFactoryReset();
+            delay(500);
+            enterAPMode();
+        } else if (heldTime >= LONG_PRESS_DURATION && heldTime < VERY_LONG_PRESS_DURATION && !apTriggered && !apModeActive) {
+            apTriggered = true;
+            logMessage(">> 3s Long Press detected! Entering AP Configuration Mode...");
+            enterAPMode();
+        }
+    } else if (currentState == HIGH && buttonStateLast == LOW) {
+        buttonStateLast = HIGH;
+    }
+}
+
+// --- ESP8266 Web OTA Firmware Update Handler ---
+void setupOTARoutes(bool requireAuth) {
+    server.on("/update", HTTP_POST, [requireAuth]() {
+        if (requireAuth && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
+        server.sendHeader("Connection", "close");
+        if (Update.hasError()) {
+            server.send(200, "text/html", "<h3>OTA Update Failed! Rebooting...</h3><script>setTimeout(()=>{window.location='/'}, 4000);</script>");
+        } else {
+            server.send(200, "text/html", "<h3>OTA Update Successful! Rebooting ESP8266...</h3><script>setTimeout(()=>{window.location='/'}, 6000);</script>");
+        }
+        delay(1000);
+        ESP.restart();
+    }, [requireAuth]() {
+        if (requireAuth && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return;
+        }
+        HTTPUpload& upload = server.upload();
+        if (upload.status == UPLOAD_FILE_START) {
+            WiFiUDP::stopAll();
+            Serial.printf(">> [OTA] Update Start: %s\n", upload.filename.c_str());
+            uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+            if (!Update.begin(maxSketchSpace)) {
+                Update.printError(Serial);
+            }
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                Update.printError(Serial);
+            }
+        } else if (upload.status == UPLOAD_FILE_END) {
+            if (Update.end(true)) {
+                Serial.printf(">> [OTA] Update Success: %u bytes\nRebooting...\n", upload.totalSize);
+            } else {
+                Update.printError(Serial);
+            }
+        }
     });
-    server.on("/config", []() { server.send_P(200, "text/html", CONFIG_PAGE); });
-    server.on("/get-config", []() {
+}
+
+void registerWebRoutes(bool inAPMode) {
+    server.on("/", HTTP_GET, [inAPMode]() {
+        if (!inAPMode && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
+        if (inAPMode) {
+            server.send_P(200, "text/html", CONFIG_PAGE);
+        } else {
+            String html = FPSTR(MAIN_PAGE);
+            html.replace("{{WEB_USER}}", stored_web_user);
+            html.replace("{{WEB_PASS}}", stored_web_pass);
+            server.send(200, "text/html", html);
+        }
+    });
+
+    server.on("/config", HTTP_GET, [inAPMode]() {
+        if (!inAPMode && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
+        server.send_P(200, "text/html", CONFIG_PAGE);
+    });
+
+    server.on("/get-config", HTTP_GET, [inAPMode]() {
+        if (!inAPMode && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
         JsonDocument doc;
         doc["hostname"] = mdns_hostname;
         doc["ssid"] = stored_ssid;
@@ -1094,18 +883,17 @@ void registerWebRoutes(bool inAPMode) {
         doc["pass"] = mqtt_pass;
         doc["tcmd"] = mqtt_topic_cmd;
         doc["tstate"] = mqtt_topic_state;
-        doc["sinric_enabled"] = sinric_enabled;
-        doc["sinric_app_key"] = sinric_app_key;
-        doc["sinric_app_secret"] = sinric_app_secret;
-        doc["sinric_relay1_id"] = sinric_relay_ids[0];
-        doc["sinric_relay2_id"] = sinric_relay_ids[1];
-        doc["sinric_fan_id"] = sinric_fan_id;
-        doc["sinric_fan_mode"] = sinric_fan_mode;
+        doc["wuser"] = stored_web_user;
+        doc["wpass"] = stored_web_pass;
         String resp;
         serializeJson(doc, resp);
         server.send(200, "application/json", resp);
     });
-    server.on("/save-settings", HTTP_POST, []() {
+
+    server.on("/save-settings", HTTP_POST, [inAPMode]() {
+        if (!inAPMode && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
         saveConfig(
             server.hasArg("mdns_hostname") ? server.arg("mdns_hostname") : DEFAULT_HOSTNAME,
             server.hasArg("wifi_ssid") ? server.arg("wifi_ssid") : DEFAULT_SSID,
@@ -1117,13 +905,8 @@ void registerWebRoutes(bool inAPMode) {
             server.hasArg("mqtt_pass") ? server.arg("mqtt_pass") : DEFAULT_MQTT_PASS,
             server.hasArg("mqtt_topic_cmd") ? server.arg("mqtt_topic_cmd") : DEFAULT_MQTT_TOPIC_CMD,
             server.hasArg("mqtt_topic_state") ? server.arg("mqtt_topic_state") : DEFAULT_MQTT_TOPIC_STATE,
-            server.hasArg("sinric_enabled"),
-            server.hasArg("sinric_app_key") ? server.arg("sinric_app_key") : DEFAULT_SINRIC_APP_KEY,
-            server.hasArg("sinric_app_secret") ? server.arg("sinric_app_secret") : DEFAULT_SINRIC_APP_SECRET,
-            server.hasArg("sinric_relay1_id") ? server.arg("sinric_relay1_id") : DEFAULT_SINRIC_RELAY1_ID,
-            server.hasArg("sinric_relay2_id") ? server.arg("sinric_relay2_id") : DEFAULT_SINRIC_RELAY2_ID,
-            server.hasArg("sinric_fan_id") ? server.arg("sinric_fan_id") : DEFAULT_SINRIC_FAN_ID,
-            server.hasArg("sinric_fan_mode") ? server.arg("sinric_fan_mode") : DEFAULT_SINRIC_FAN_MODE
+            server.hasArg("web_user") && server.arg("web_user") != "" ? server.arg("web_user") : DEFAULT_WEB_USER,
+            server.hasArg("web_pass") && server.arg("web_pass") != "" ? server.arg("web_pass") : DEFAULT_WEB_PASS
         );
 
         String deviceIp = WiFi.localIP().toString();
@@ -1138,6 +921,28 @@ void registerWebRoutes(bool inAPMode) {
         delay(1000);
         ESP.restart();
     });
+
+    setupOTARoutes(!inAPMode);
+
+    server.on("/reboot-ap", HTTP_GET, [inAPMode]() {
+        if (!inAPMode && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
+        server.send(200, "text/html", "<h3>Rebooting to AP Mode...</h3>");
+        delay(1000);
+        enterAPMode();
+    });
+
+    server.on("/factory-reset", HTTP_GET, [inAPMode]() {
+        if (!inAPMode && !server.authenticate(stored_web_user.c_str(), stored_web_pass.c_str())) {
+            return server.requestAuthentication();
+        }
+        performFactoryReset();
+        server.send(200, "text/html", "<h3>Factory Reset Complete! Entering AP Mode...</h3>");
+        delay(1000);
+        enterAPMode();
+    });
+
     server.begin();
 }
 
@@ -1157,6 +962,10 @@ void enterAPMode() {
     logMessage(">> AP Password: " + String(apPass));
     logMessage(">> AP IP Addr:  " + WiFi.softAPIP().toString());
     beepBuzzer(BUZZER_FREQ + 500, 180);
+
+    if (MDNS.begin(mdns_hostname.c_str())) {
+        logMessage(">> mDNS responder started in AP mode: http://" + mdns_hostname + ".local/");
+    }
 
     webSocket.close();
     server.stop();
@@ -1183,21 +992,17 @@ void checkWiFiConnection() {
             if (!mdnsStarted) {
                 setupMDNS();
             }
-            if (sinric_enabled && !sinricInitialized) {
-                setupSinricPro();
-            }
         }
     }
 }
 
 void reconnectMQTT() {
     if (!mqtt_enabled || apModeActive || mqttClient.connected() || WiFi.status() != WL_CONNECTED) return;
-    if (sinric_enabled && sinricInitialized && !SinricPro.isConnected()) return;
 
     static unsigned long lastRetry = 0;
     if (millis() - lastRetry > 15000) {
         lastRetry = millis();
-        String clientId = mdns_hostname + "-" + String(ESP.getChipId());
+        String clientId = mdns_hostname + "-" + String(ESP.getChipId(), HEX);
         if (mqttClient.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {
             mqttClient.subscribe(mqtt_topic_cmd.c_str());
             logMessage(">> MQTT Connected & Subscribed!");
@@ -1223,21 +1028,51 @@ bool sendPeriodicStatus(void*) {
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
     switch (type) {
         case WStype_DISCONNECTED:
+            if (num < 10) wsAuthenticated[num] = false;
             break;
-        case WStype_CONNECTED: {
-            JsonDocument doc;
-            doc["POWER1"] = relayStates[0] ? "ON" : "OFF";
-            doc["POWER2"] = relayStates[1] ? "ON" : "OFF";
-            doc["Dimmer"] = dimm_value;
-            String out;
-            serializeJson(doc, out);
-            webSocket.sendTXT(num, out);
+        case WStype_CONNECTED:
+            if (num < 10) wsAuthenticated[num] = false;
             break;
-        }
         case WStype_TEXT: {
             JsonDocument doc;
             DeserializationError error = deserializeJson(doc, payload, length);
-            if (!error && doc.containsKey("command")) {
+            if (error) break;
+
+            if (doc["auth"].is<JsonObject>()) {
+                JsonObject auth = doc["auth"];
+                String u = auth["user"] | "";
+                String p = auth["pass"] | "";
+                if (u == stored_web_user && p == stored_web_pass) {
+                    if (num < 10) wsAuthenticated[num] = true;
+                    JsonDocument resp;
+                    resp["type"] = "console_log";
+                    resp["message"] = ">> WebSocket authenticated successfully.";
+                    String out;
+                    serializeJson(resp, out);
+                    webSocket.sendTXT(num, out);
+                    handleCommand("STATUS");
+                } else {
+                    JsonDocument resp;
+                    resp["type"] = "console_log";
+                    resp["message"] = ">> WebSocket authentication failed!";
+                    String out;
+                    serializeJson(resp, out);
+                    webSocket.sendTXT(num, out);
+                }
+                break;
+            }
+
+            if (num < 10 && !wsAuthenticated[num]) {
+                JsonDocument resp;
+                resp["type"] = "console_log";
+                resp["message"] = ">> Unauthorized: Please authenticate first.";
+                String out;
+                serializeJson(resp, out);
+                webSocket.sendTXT(num, out);
+                break;
+            }
+
+            if (doc["command"].is<const char*>()) {
                 String cmd = doc["command"].as<String>();
                 handleCommand(cmd);
             }
@@ -1257,10 +1092,17 @@ void handleCommand(String cmd) {
     else if (cmd.startsWith("DIMMER ")) setDimmerLevel(cmd.substring(7).toInt());
     else if (cmd == "DIMM_UP") dimm_Up();
     else if (cmd == "DIMM_DN") dimm_Dn();
-    else if (cmd == "ALL_ON") { setRelayState(1, true); setRelayState(2, true); setDimmerLevel(DIMMER_MAX); }
-    else if (cmd == "ALL_OFF") { setRelayState(1, false); setRelayState(2, false); setDimmerLevel(DIMMER_MIN); }
-    else if (cmd == "AP_MODE") { enterAPMode(); }
-    else if (cmd == "STATUS") {
+    else if (cmd == "ALL_ON") {
+        setRelayState(1, true);
+        setRelayState(2, true);
+        triacOn();
+    } else if (cmd == "ALL_OFF") {
+        setRelayState(1, false);
+        setRelayState(2, false);
+        triacOff();
+    } else if (cmd == "AP_MODE") {
+        enterAPMode();
+    } else if (cmd == "STATUS") {
         logMessage(">> [STATUS REQUEST] Refreshing States...");
         if (mqtt_enabled && !mqttClient.connected()) {
             reconnectMQTT();
@@ -1270,31 +1112,32 @@ void handleCommand(String cmd) {
         logMessage("-> Relay 1: " + String(relayStates[0] ? "ON" : "OFF"));
         logMessage("-> Relay 2: " + String(relayStates[1] ? "ON" : "OFF"));
         logMessage("-> Fan Dimmer Level: " + String(dimm_value) + " (Triac: " + String(triacState ? "ACTIVE" : "OFF") + ")");
-        logMessage("-> SinricPro: " + String(sinric_enabled ? (sinricInitialized ? "ENABLED/INIT" : "ENABLED/PENDING") : "DISABLED") + " (mode: " + sinric_fan_mode + ")");
         logMessage("-> MQTT Status: " + String(!mqtt_enabled ? "DISABLED" : (mqttClient.connected() ? "CONNECTED" : "DISCONNECTED")));
     }
 }
 
 void setup() {
+    pinMode(TriacPin, OUTPUT);
+    digitalWrite(TriacPin, LOW);
+
     Serial.begin(115200);
-    EEPROM.begin(512);
+    EEPROM.begin(EEPROM_TOTAL_SIZE);
     delay(1000);
+
+    pinMode(CONFIG_BUTTON_PIN, INPUT_PULLUP);
 
     pinMode(RelayPin1, OUTPUT);
     pinMode(RelayPin2, OUTPUT);
-    pinMode(TriacPin, OUTPUT);
     pinMode(BuzzerPin, OUTPUT);
     digitalWrite(RelayPin1, HIGH);
     digitalWrite(RelayPin2, HIGH);
-    digitalWrite(TriacPin, LOW);
     digitalWrite(BuzzerPin, LOW);
 
     pinMode(ZeroCrossPin, INPUT_PULLUP);
     pinMode(SwitchPin1, INPUT_PULLUP);
     pinMode(SwitchPin2, INPUT_PULLUP);
     pinMode(DimmerDownPin, INPUT_PULLUP);
-    // GPIO16 (D0) lacks a standard internal pull-up; use an external 10k pull-up to 3.3V if active-low
-    pinMode(DimmerUpPin, INPUT);
+    pinMode(DimmerUpPin, INPUT_PULLUP);
 
     ButtonConfig* btnConfig = ButtonConfig::getSystemButtonConfig();
     btnConfig->setEventHandler(handleButtonEvent);
@@ -1320,15 +1163,15 @@ void setup() {
         }
         EEPROM.commit();
 
-        loadConfig();
+        setDefaultConfig();
         enterAPMode();
         return;
     }
 
     loadConfig();
 
-    timer1_isr_init();
     timer1_attachInterrupt(onTimer1Fire);
+    timer1_enable(TIM_DIV16, TIM_EDGE, TIM_SINGLE);
     attachInterrupt(digitalPinToInterrupt(ZeroCrossPin), handleZeroCross, RISING);
 
     eepromState();
@@ -1345,7 +1188,6 @@ void setup() {
         logMessage(">> WiFi Connected Successfully!");
         logMessage(">> Local IP Address: " + WiFi.localIP().toString());
         setupMDNS();
-        setupSinricPro();
         beepBuzzer(BUZZER_FREQ + 300, 80);
     } else {
         logMessage(">> WiFi Connection Failed. Entering background retry mode...");
@@ -1367,8 +1209,11 @@ void setup() {
 }
 
 void loop() {
+    checkButton();
+
     if (apModeActive) {
         server.handleClient();
+        if (mdnsStarted) MDNS.update();
         buttonRelay1.check();
         buttonRelay2.check();
         buttonDimDown.check();
@@ -1378,14 +1223,7 @@ void loop() {
     }
 
     checkWiFiConnection();
-    if (mdnsStarted) {
-        MDNS.update();
-    }
-
-    if (sinric_enabled && sinricInitialized && WiFi.status() == WL_CONNECTED) {
-        SinricPro.handle();
-        flushSinricFanEvents();
-    }
+    if (mdnsStarted) MDNS.update();
 
     if (mqtt_enabled) {
         if (!mqttClient.connected()) {
